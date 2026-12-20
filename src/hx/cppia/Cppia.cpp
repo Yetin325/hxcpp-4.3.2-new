@@ -39,6 +39,7 @@ static bool isNumeric(ExprType t) { return t==etInt || t==etFloat; }
 void cppiaClassMark(CppiaClassInfo *inClass,hx::MarkContext *__inCtx);
 void cppiaClassVisit(CppiaClassInfo *inClass,hx::VisitContext *__inCtx);
 int getScriptId(hx::Class inClass);
+CppiaClassInfo *getLiveCppiaClass(hx::Class inClass);
 
 #ifndef __has_builtin
 #define __has_builtin(x) 0
@@ -1904,7 +1905,7 @@ struct CallStatic : public CppiaExpr
       CppiaExpr *replace = 0;
       if (type->cppiaClass)
       {
-         ScriptCallable *func = (ScriptCallable *)type->cppiaClass->findFunction(true,fieldId);
+         ScriptCallable *func = (ScriptCallable *)type->cppiaClass->findFunction(true,fieldId,inModule);
          if (!func)
          {
             CPPIALOG("Could not find static function %s in %s\n", field.out_str(), type->name.out_str());
@@ -1921,6 +1922,13 @@ struct CallStatic : public CppiaExpr
          if (func.signature)
          {
             //CPPIALOG(" found function %s\n", func.signature );
+            // Origin 0.9 adds an optional shared flag. Accept only its default null.
+            if (type->name==HX_CSTRING("openfl.display.BitmapData") && field==HX_CSTRING("fromTexture") &&
+                !strcmp(func.signature,"oo") && args.size()==2 && !strcmp(args.back()->getName(),"NullVal"))
+            {
+               delete args.back();
+               args.pop_back();
+            }
             replace = new CallHaxe( this, func, 0, args, true );
          }
          else
@@ -2138,7 +2146,7 @@ struct CallMemberVTable : public CppiaExpr
          thisExpr = thisExpr->link(inModule);
       LinkExpressions(args,inModule);
 
-      TypeData *type = inModule.types[funcProto->returnType];
+      TypeData *type = funcProto->cppia.types[funcProto->returnType];
       // These types may have natively been returned as ints or non-objects
       checkInterfaceReturnType = isInterfaceCall && (returnType==etFloat || type->isDynamic);
 
@@ -2903,7 +2911,7 @@ struct GetFieldByName : public CppiaDynamicExpr
       TypeData *type = inModule.types[classId];
       if (!isStatic && type->cppiaClass)
       {
-         vtableSlot  = type->cppiaClass->findFunctionSlot(nameId);
+         vtableSlot  = type->cppiaClass->findFunctionSlot(nameId,inModule);
          isInterface = type->cppiaClass->isInterface;
          name = inModule.strings[nameId];
       }
@@ -2911,7 +2919,7 @@ struct GetFieldByName : public CppiaDynamicExpr
       {
          if (type->cppiaClass)
          {
-            CppiaVar *var = type->cppiaClass->findVar(true,nameId);
+            CppiaVar *var = type->cppiaClass->findVar(true,nameId,inModule);
             if (var)
             {
                CppiaExpr *replace = var->createAccess(this);
@@ -2922,7 +2930,7 @@ struct GetFieldByName : public CppiaDynamicExpr
                return replace;
             }
 
-            CppiaExpr *func = type->cppiaClass->findFunction(true,nameId);
+            CppiaExpr *func = type->cppiaClass->findFunction(true,nameId,inModule);
             if (func)
             {
                CppiaExprWithValue *replace = new CppiaExprWithValue(this);
@@ -3279,18 +3287,18 @@ struct CallMember : public CppiaExpr
          if (callSuperField)
          {
             // Bind now ...
-            ScriptCallable *func = (ScriptCallable *)type->cppiaClass->findFunction(false, fieldId) ;
+            ScriptCallable *func = (ScriptCallable *)type->cppiaClass->findFunction(false, fieldId, inModule) ;
             if (func)
                replace = new CallFunExpr( this, thisExpr, func, args, true );
          }
          else
          {
-            int vtableSlot = type->cppiaClass->findFunctionSlot(fieldId);
+            int vtableSlot = type->cppiaClass->findFunctionSlot(fieldId,inModule);
 
             //CPPIALOG("   vslot %d\n", vtableSlot);
             if (vtableSlot!=-1)
             {
-               CppiaFunction *funcProto = type->cppiaClass->findVTableFunction(fieldId);
+               CppiaFunction *funcProto = type->cppiaClass->findVTableFunction(fieldId,inModule);
                int scriptPos = type->cppiaClass->getScriptVTableOffset();
                replace = new CallMemberVTable( this, thisExpr, vtableSlot, scriptPos, funcProto, type->cppiaClass->isInterface, args );
             }
@@ -3314,12 +3322,67 @@ struct CallMember : public CppiaExpr
       if (!replace && type->haxeBase)
       {
          ScriptNamedFunction func = type->haxeBase->findFunction(field.utf8_str());
+         // These 0.9 zero-argument methods return AssetPath; old host methods
+         // take an optional argument and return String. Route only this new shape.
+         if (!callSuperField && type->name==HX_CSTRING("funkin.play.notes.notestyle.NoteStyle") &&
+             args.empty() && func.signature && !strcmp(func.signature,"so"))
+         {
+            const char *bridgeName = 0;
+            if (field==HX_CSTRING("getNoteAssetPath")) bridgeName = "__nfPreviewNoteAssetPath";
+            else if (field==HX_CSTRING("getHoldNoteAssetPath")) bridgeName = "__nfPreviewHoldNoteAssetPath";
+            else if (field==HX_CSTRING("getStrumlineAssetPath")) bridgeName = "__nfPreviewStrumlineAssetPath";
+            if (bridgeName)
+            {
+               ScriptNamedFunction bridge = type->haxeBase->findFunction(bridgeName);
+               if (!bridge.signature || strcmp(bridge.signature,"o"))
+                  throw "Missing Origin 0.9 NoteStyle CPPIA bridge";
+               func = bridge;
+            }
+         }
+         // One-argument 0.9 path APIs return AssetPath; their old host
+         // counterparts have a second optional argument and return String.
+         if (!callSuperField && type->name==HX_CSTRING("funkin.play.notes.notestyle.NoteStyle") &&
+             args.size()==1 && func.signature)
+         {
+            const char *bridgeName = 0;
+            const char *bridgeSignature = 0;
+            if (field==HX_CSTRING("getCountdownSoundPath") && !strcmp(func.signature,"soo"))
+            { bridgeName = "__nfPreviewCountdownSoundPath"; bridgeSignature = "oo"; }
+            else if (field==HX_CSTRING("buildJudgementSpritePath") && !strcmp(func.signature,"sso"))
+            { bridgeName = "__nfPreviewJudgementSpritePath"; bridgeSignature = "os"; }
+            else if (field==HX_CSTRING("buildComboNumSpritePath") && !strcmp(func.signature,"sio"))
+            { bridgeName = "__nfPreviewComboNumSpritePath"; bridgeSignature = "oi"; }
+            else if (field==HX_CSTRING("getHoldCoverDirectionAssetPath") && !strcmp(func.signature,"sio"))
+            { bridgeName = "__nfPreviewHoldCoverDirectionAssetPath"; bridgeSignature = "oi"; }
+            if (bridgeName)
+            {
+               ScriptNamedFunction bridge = type->haxeBase->findFunction(bridgeName);
+               if (!bridge.signature || strcmp(bridge.signature,bridgeSignature))
+                  throw "Missing Origin 0.9 NoteStyle CPPIA bridge";
+               func = bridge;
+            }
+         }
          if (func.signature)
          {
             if (callSuperField && !func.superExecute)
                CPPIALOG("Warning - calling super host '%s' from cppia can lead to infinte recursion\n", field.utf8_str());
 
             //CPPIALOG(" found function %s\n", func.signature );
+            // Origin 0.9 adds an optional blend target to these camera methods.
+            // Only discard its literal default; a non-null target has different semantics.
+            const bool originCameraDefaultBlendTarget = type->name==HX_CSTRING("flixel.FlxCamera") &&
+               ((field==HX_CSTRING("drawTriangles") && !strcmp(func.signature,"vooooooooooo")) ||
+                (field==HX_CSTRING("drawPixels") && !strcmp(func.signature,"vooooooo")) ||
+                (field==HX_CSTRING("copyPixels") && !strcmp(func.signature,"voooooooo")) ||
+                (field==HX_CSTRING("startTrianglesBatch") && !strcmp(func.signature,"ooooooo")) ||
+                (field==HX_CSTRING("getNewDrawTrianglesItem") && !strcmp(func.signature,"ooooooo")) ||
+                (field==HX_CSTRING("startQuadBatch") && !strcmp(func.signature,"ooioooo")));
+            if (originCameraDefaultBlendTarget && args.size()==strlen(func.signature) &&
+                !strcmp(args.back()->getName(),"NullVal"))
+            {
+               delete args.back();
+               args.pop_back();
+            }
             replace = new CallHaxe( this, func, thisExpr, args, false, callSuperField && func.superExecute);
          }
       }
@@ -4583,7 +4646,7 @@ struct GetFieldByLinkage : public CppiaExpr
 
       if (!offset && type->cppiaClass)
       {
-         CppiaVar *var = type->cppiaClass->findVar(false, fieldId);
+         CppiaVar *var = type->cppiaClass->findVar(false, fieldId, inModule);
          if (var)
          {
             offset = var->offset;
@@ -8087,13 +8150,28 @@ void TypeData::link(CppiaModule &inModule)
      cppiaSuperType->link(inModule);
    }
 
+   // Set when the type is a class of another module that is still loaded.
+   CppiaClassInfo *foreign = 0;
+
    if (name.length>0)
    {
       haxeClass = hx::Class_obj::Resolve(name);
       int scriptId = getScriptId(haxeClass);
       if (scriptId>0 && scriptId!=inModule.scriptId)
       {
-         DBGLOG("Reference to old script %s - ignoring\n", haxeClass.mPtr->mName.out_str());
+         // if its not in our module, try to live load it from all other modules
+         if (!cppiaClass)
+            foreign = getLiveCppiaClass(haxeClass);
+
+         if (foreign)
+         {
+            DBGLOG("Class %s comes from another module\n", haxeClass.mPtr->mName.out_str());
+            cppiaClass = foreign;
+         }
+         else
+         {
+            DBGLOG("Reference to old script %s - ignoring\n", haxeClass.mPtr->mName.out_str());
+         }
          haxeClass.mPtr = 0;
       }
       DBGLOG("Link %s, haxe=%s\n", name.out_str(), haxeClass.mPtr ? haxeClass.mPtr->mName.out_str() : "?" );
@@ -8149,6 +8227,11 @@ void TypeData::link(CppiaModule &inModule)
          }
 
          DBGLOG("array type %d\n",arrayType);
+      }
+      else if (foreign)
+      {
+         haxeBase = foreign->haxeBase;
+         haxeClass.mPtr = foreign->type ? foreign->type->haxeClass.mPtr : 0;
       }
       else if (!haxeClass.mPtr && cppiaSuperType)
       {

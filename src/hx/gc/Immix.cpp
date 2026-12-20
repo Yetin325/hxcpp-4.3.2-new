@@ -5,6 +5,7 @@
 #include <hx/Thread.h>
 #include "../Hash.h"
 #include "GcRegCapture.h"
+#include "DeferredNativeFinalizer.h"
 #include <hx/Unordered.h>
 
 #ifdef __APPLE__
@@ -23,6 +24,10 @@
 
 #include <string>
 #include <stdlib.h>
+
+#ifdef _MSC_VER
+   #include <intrin.h>
+#endif
 
 #if defined(_M_AMD64) || defined(_M_X64) || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
    #include <emmintrin.h>
@@ -68,6 +73,10 @@ enum { gAlwaysMove = false };
 
 #ifdef ANDROID
 #include <android/log.h>
+#include <dlfcn.h>
+#include <sys/system_properties.h>
+#include <time.h>
+#include <unordered_map>
 #endif
 
 #if defined(HX_LINUX) || defined(HX_ANDROID)
@@ -87,6 +96,453 @@ enum { gAlwaysMove = false };
 #include <cstdint>
 #include <inttypes.h>
 
+#ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+#include <atomic>
+#endif
+
+#ifdef ANDROID
+struct GcHaxeCallbackSample
+{
+   const void *address;
+   std::uint64_t totalNs;
+   unsigned calls;
+};
+
+struct GcFinalizerTiming
+{
+   enum { HaxeSampleSites = 4 };
+   std::uint64_t internalNs;
+   std::uint64_t haxeNs;
+   std::uint64_t sampledCallbackNs;
+   std::uint64_t sampledDeleteNs;
+   std::uint64_t haxeSampledCallbackNs;
+   unsigned internalDeletes;
+   unsigned callbackSamples;
+   unsigned deleteSamples;
+   unsigned haxeCalls;
+   unsigned haxeCallbackSamples;
+   GcHaxeCallbackSample haxeSites[HaxeSampleSites];
+
+   void AddHaxeCallbackSample(const void *address, std::uint64_t duration)
+   {
+      haxeSampledCallbackNs += duration;
+      ++haxeCallbackSamples;
+      for (GcHaxeCallbackSample &site : haxeSites)
+      {
+         if (!site.address || site.address == address)
+         {
+            site.address = address;
+            site.totalNs += duration;
+            ++site.calls;
+            break;
+         }
+      }
+   }
+};
+#endif
+
+struct GcMarkTiming
+{
+   std::uint64_t totalNs;
+   std::uint64_t finalizerNs;
+   unsigned finalizerCalls;
+   unsigned passes;
+   bool valid;
+   #ifdef ANDROID
+   GcFinalizerTiming finalizerDetail;
+   std::uint64_t resetMarksNs;
+   std::uint64_t classStaticsNs;
+   std::uint64_t localStacksNs;
+   std::uint64_t traceObjectsNs;
+   int heapBlocks;
+   bool detailed;
+   #endif
+};
+
+struct GcThreadWait
+{
+   std::uint64_t durationNs;
+   int threadId;
+};
+
+#ifdef ANDROID
+static std::uint64_t GcMonotonicNs()
+{
+   timespec stamp = {};
+   if (clock_gettime(CLOCK_MONOTONIC, &stamp) != 0)
+      return 0;
+   return static_cast<std::uint64_t>(stamp.tv_sec) * 1000000000 + stamp.tv_nsec;
+}
+
+static std::uint64_t GcElapsedNs(std::uint64_t start)
+{
+   const std::uint64_t end = GcMonotonicNs();
+   return start && end >= start ? end - start : 0;
+}
+
+static bool LogAllAndroidGcPauses()
+{
+   static const bool enabled = [] {
+      char level[PROP_VALUE_MAX] = {};
+      __system_property_get("log.tag.NovaFlareGc", level);
+      return level[0] == 'V' || level[0] == 'v';
+   }();
+   return enabled;
+}
+
+struct GcLargeFreeTiming
+{
+   std::uint64_t recycledNs;
+   std::uint64_t directNs;
+   std::uint64_t longestNs;
+   unsigned longestBytes;
+   std::uint64_t bytes;
+   unsigned recycledCount;
+   unsigned directCount;
+
+   void Free(unsigned int *blob, bool recycled)
+   {
+      const unsigned size = *blob;
+      bytes += size;
+      const std::uint64_t start = GcMonotonicNs();
+      HxFree(blob);
+      const std::uint64_t end = GcMonotonicNs();
+      const std::uint64_t duration = start && end >= start ? end - start : 0;
+      if (recycled)
+      {
+         recycledNs += duration;
+         ++recycledCount;
+      }
+      else
+      {
+         directNs += duration;
+         ++directCount;
+      }
+      if (duration > longestNs)
+      {
+         longestNs = duration;
+         longestBytes = size;
+      }
+   }
+};
+
+struct GcPauseTiming
+{
+   GcMarkTiming mark;
+   GcThreadWait longestWait;
+   GcLargeFreeTiming largeFree;
+   std::uint64_t pauseStartNs;
+   std::uint64_t threadsReadyNs;
+   std::uint64_t markingStartNs;
+   std::uint64_t largeSweepStartNs;
+   std::uint64_t largeSweepEndNs;
+   std::uint64_t pauseEndNs;
+   std::uint64_t deferredLargeFreeBytes;
+   unsigned deferredLargeFreeCount;
+   std::uint64_t deferredRecycledBytes;
+   unsigned deferredRecycledCount;
+   std::uint64_t deferredFinalizerBytes;
+   unsigned deferredFinalizerCount;
+   bool generational;
+   bool fullReclaim;
+   bool compactRequested;
+   bool allocatorLocked;
+   bool allocationPressure;
+   bool automaticGcEnabled;
+   bool fullMarkAfterDisabledAllocationGc;
+   bool majorRequested;
+   bool generationalPreferredNext;
+   int predictedYoungFillPermille;
+   int predictedYoungFillAtTargetPermille;
+
+   bool HasValidTimestamps() const
+   {
+      return pauseStartNs && mark.valid && threadsReadyNs >= pauseStartNs &&
+             markingStartNs >= threadsReadyNs &&
+             largeSweepStartNs >= markingStartNs + mark.totalNs &&
+             largeSweepEndNs >= largeSweepStartNs && pauseEndNs >= largeSweepEndNs;
+   }
+
+   bool IsSlow() const
+   {
+      constexpr std::uint64_t slowPauseNs = 50000000;
+      return pauseEndNs - pauseStartNs >= slowPauseNs;
+   }
+
+   void LogHaxeCallbackSites() const
+   {
+      for (const GcHaxeCallbackSample &site : mark.finalizerDetail.haxeSites)
+      {
+         if (!site.calls)
+            continue;
+         Dl_info library = {};
+         if (!dladdr(site.address, &library) || !library.dli_fbase || !library.dli_fname)
+            continue;
+
+         const char *lastSlash = strrchr(library.dli_fname, '/');
+         const char *fileName = lastSlash ? lastSlash + 1 : library.dli_fname;
+         const std::uintptr_t offset = reinterpret_cast<std::uintptr_t>(site.address) -
+                                       reinterpret_cast<std::uintptr_t>(library.dli_fbase);
+         __android_log_print(ANDROID_LOG_VERBOSE, "NovaFlareGc",
+            "haxe_finalizer_site gc_start_ns=%" PRIu64 " module=%s offset=0x%" PRIxPTR
+            " samples=%u sampled_ns=%" PRIu64,
+            pauseStartNs, fileName, offset, site.calls, site.totalNs);
+      }
+   }
+
+   void Log() const
+   {
+      const bool slow = IsSlow();
+      __android_log_print(slow ? ANDROID_LOG_WARN : ANDROID_LOG_VERBOSE, "NovaFlareGc",
+         "%s start_ns=%" PRIu64 " end_ns=%" PRIu64
+         " pause_us=%" PRIu64 " rendezvous_us=%" PRIu64
+         " slowest_thread=%d slowest_wait_us=%" PRIu64 " setup_us=%" PRIu64
+         " mark_us=%" PRIu64 " finalizers_us=%" PRIu64 " reclaim_and_prepare_us=%" PRIu64
+         " large_sweep_us=%" PRIu64 " post_sweep_us=%" PRIu64
+         " large_free_recycled_us=%" PRIu64 " large_free_direct_us=%" PRIu64
+         " large_free_max_us=%" PRIu64 " large_free_max_bytes=%u large_free_bytes=%" PRIu64
+         " large_free_recycled_count=%u large_free_direct_count=%u"
+         " large_free_deferred_count=%u large_free_deferred_bytes=%" PRIu64
+         " recycled_free_deferred_count=%u recycled_free_deferred_bytes=%" PRIu64
+         " native_finalizer_deferred_count=%u native_finalizer_deferred_bytes=%" PRIu64
+         " mark_passes=%u finalizer_calls=%u young=%d full_reclaim=%d compact_requested=%d allocator_locked=%d auto_gc=%d"
+         " full_mark_after_disabled_allocation_gc=%d major_requested=%d next_young=%d next_young_fill_permille=%d"
+         " allocation_pressure=%d target_young_fill_permille=%d"
+         " mark_class_statics_us=%" PRIu64 " mark_local_stacks_us=%" PRIu64
+         " mark_reset_us=%" PRIu64 " mark_trace_us=%" PRIu64 " heap_blocks=%d"
+         " finalizer_internal_us=%" PRIu64 " finalizer_haxe_us=%" PRIu64
+         " finalizer_internal_deleted=%u finalizer_callback_samples=%u finalizer_callback_sample_ns=%" PRIu64
+         " finalizer_delete_samples=%u finalizer_delete_sample_ns=%" PRIu64
+         " haxe_finalizer_calls=%u haxe_callback_samples=%u haxe_callback_sample_ns=%" PRIu64,
+         slow ? "slow_gc" : "gc_sample", pauseStartNs, pauseEndNs,
+         (pauseEndNs - pauseStartNs) / 1000,
+         (threadsReadyNs - pauseStartNs) / 1000, longestWait.threadId,
+         longestWait.durationNs / 1000, (markingStartNs - threadsReadyNs) / 1000,
+         (mark.totalNs - mark.finalizerNs) / 1000, mark.finalizerNs / 1000,
+         (largeSweepStartNs - markingStartNs - mark.totalNs) / 1000,
+         (largeSweepEndNs - largeSweepStartNs) / 1000, (pauseEndNs - largeSweepEndNs) / 1000,
+         largeFree.recycledNs / 1000, largeFree.directNs / 1000,
+         largeFree.longestNs / 1000, largeFree.longestBytes, largeFree.bytes, largeFree.recycledCount, largeFree.directCount,
+         deferredLargeFreeCount, deferredLargeFreeBytes,
+         deferredRecycledCount, deferredRecycledBytes,
+         deferredFinalizerCount, deferredFinalizerBytes,
+         mark.passes, mark.finalizerCalls, generational, fullReclaim, compactRequested, allocatorLocked,
+         automaticGcEnabled, fullMarkAfterDisabledAllocationGc, majorRequested, generationalPreferredNext,
+         predictedYoungFillPermille, allocationPressure, predictedYoungFillAtTargetPermille,
+         mark.classStaticsNs / 1000, mark.localStacksNs / 1000,
+         mark.resetMarksNs / 1000, mark.traceObjectsNs / 1000, mark.heapBlocks,
+         mark.finalizerDetail.internalNs / 1000, mark.finalizerDetail.haxeNs / 1000,
+         mark.finalizerDetail.internalDeletes, mark.finalizerDetail.callbackSamples,
+         mark.finalizerDetail.sampledCallbackNs, mark.finalizerDetail.deleteSamples, mark.finalizerDetail.sampledDeleteNs,
+         mark.finalizerDetail.haxeCalls, mark.finalizerDetail.haxeCallbackSamples, mark.finalizerDetail.haxeSampledCallbackNs);
+      if (mark.detailed)
+         LogHaxeCallbackSites();
+   }
+};
+
+struct GcPendingPauses
+{
+   // GetFreeBlock can collect twice while holding the thread-state lock.
+   GcPauseTiming timings[2];
+   unsigned count;
+
+   void Add(const GcPauseTiming &timing)
+   {
+      if (count < sizeof(timings) / sizeof(timings[0]))
+         timings[count++] = timing;
+   }
+
+   void Log()
+   {
+      for (unsigned index = 0; index < count; ++index)
+         timings[index].Log();
+      count = 0;
+   }
+};
+
+static thread_local GcPendingPauses pendingGcPauses = {};
+#endif
+
+#ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+class DeferredGcFrees
+{
+public:
+   enum class LargeRelease { Direct, Recycled, AdditionalRecycled };
+
+   bool CanStage() const
+   {
+      return !mBusy.load(std::memory_order_acquire) && mWorker != Worker::Unavailable;
+   }
+
+   static bool IsLargeRelease(const unsigned int *blob)
+   {
+      return static_cast<size_t>(*blob) + 2 * sizeof(*blob) >= MinLargeBytes;
+   }
+
+   static bool HasAdditionalRecycledBatch(const hx::QuickVec<unsigned int *> &buffers)
+   {
+      if (buffers.size() >= 32)
+         return true;
+
+      size_t bytes = 0;
+      for (int index = 0; index < buffers.size(); ++index)
+         bytes += static_cast<size_t>(*buffers[index]) + 2 * sizeof(unsigned int);
+      return bytes >= MinLargeBytes;
+   }
+
+   bool TryStageLarge(unsigned int *blob, LargeRelease release)
+   {
+      const size_t bytes = static_cast<size_t>(*blob) + 2 * sizeof(*blob);
+      if (mLargeCount == MaxLargeReleases || bytes > MaxBytes - mLargeBytes - mNativeBytes)
+         return false;
+      const bool additional = release == LargeRelease::AdditionalRecycled;
+      if (additional ? bytes > MaxAdditionalRecycledBytes - mAdditionalRecycledBytes : bytes < MinLargeBytes)
+         return false;
+      if (!StartWorker())
+         return false;
+
+      mLargeBuffers[mLargeCount++] = blob;
+      mLargeBytes += bytes;
+      if (additional)
+         mAdditionalRecycledBytes += bytes;
+      if (release != LargeRelease::Direct)
+      {
+         mRecycledBytes += bytes;
+         ++mRecycledCount;
+      }
+      return true;
+   }
+
+   bool TryStageNative(const hx::NativeFinalizerRelease &release)
+   {
+      if (mNativeCount == MaxNativeReleases || mWorker == Worker::Unavailable)
+         return false;
+
+      const size_t bytes = release.measure(release.resource, release.auxiliary);
+      if (bytes > MaxNativeBytes - mNativeBytes || bytes > MaxBytes - mLargeBytes - mNativeBytes || !StartWorker())
+         return false;
+
+      mNativeReleases[mNativeCount++] = release;
+      mNativeBytes += bytes;
+      return true;
+   }
+
+   void Publish()
+   {
+      if (!mLargeCount && !mNativeCount)
+         return;
+
+      mBusy.store(true, std::memory_order_release);
+      mReady.Set();
+   }
+
+   void Wait()
+   {
+      while (mBusy.load(std::memory_order_acquire))
+         mFinished.Wait();
+   }
+
+   size_t LargeBytes() const { return mLargeBytes; }
+   unsigned LargeCount() const { return mLargeCount; }
+   size_t RecycledBytes() const { return mRecycledBytes; }
+   unsigned RecycledCount() const { return mRecycledCount; }
+   size_t NativeBytes() const { return mNativeBytes; }
+   unsigned NativeCount() const { return mNativeCount; }
+
+private:
+   enum class Worker { NotStarted, Ready, Unavailable };
+   static constexpr size_t MinLargeBytes = 1u << 20;
+   static constexpr size_t MaxBytes = 256u << 20;
+   static constexpr size_t MaxAdditionalRecycledBytes = 32u << 20;
+   static constexpr size_t MaxNativeBytes = 96u << 20;
+   static constexpr unsigned MaxLargeReleases = 4096;
+   static constexpr unsigned MaxNativeReleases = 4096;
+   unsigned int *mLargeBuffers[MaxLargeReleases];
+   hx::NativeFinalizerRelease mNativeReleases[MaxNativeReleases];
+   size_t mLargeBytes = 0;
+   size_t mAdditionalRecycledBytes = 0;
+   size_t mRecycledBytes = 0;
+   size_t mNativeBytes = 0;
+   unsigned mLargeCount = 0;
+   unsigned mRecycledCount = 0;
+   unsigned mNativeCount = 0;
+   Worker mWorker = Worker::NotStarted;
+   std::atomic<bool> mBusy{false};
+   HxSemaphore mReady;
+   HxSemaphore mFinished;
+
+   static THREAD_FUNC_TYPE Run(void *queue)
+   {
+      static_cast<DeferredGcFrees *>(queue)->ReleaseBatches();
+      THREAD_FUNC_RET;
+   }
+
+   bool StartWorker()
+   {
+      if (mWorker == Worker::NotStarted)
+         mWorker = HxCreateDetachedThread(Run, this) ? Worker::Ready : Worker::Unavailable;
+      return mWorker == Worker::Ready;
+   }
+
+   #ifdef ANDROID
+   static void LogRelease(const char *event, std::uint64_t start, std::uint64_t end, size_t bytes, unsigned count)
+   {
+      if (count && start && end >= start)
+         __android_log_print(ANDROID_LOG_VERBOSE, "NovaFlareGc",
+            "%s start_ns=%" PRIu64 " end_ns=%" PRIu64 " release_us=%" PRIu64 " bytes=%" PRIu64 " count=%u",
+            event, start, end, (end - start) / 1000, static_cast<std::uint64_t>(bytes), count);
+   }
+   #endif
+
+   void ReleaseBatches()
+   {
+      for (;;)
+      {
+         mReady.Wait();
+         if (!mBusy.load(std::memory_order_acquire))
+            continue;
+
+         #ifdef ANDROID
+         const bool measure = LogAllAndroidGcPauses();
+         const auto start = measure ? GcMonotonicNs() : 0;
+         const auto nativeBytes = mNativeBytes;
+         const auto nativeCount = mNativeCount;
+         const auto largeBytes = mLargeBytes;
+         const auto largeCount = mLargeCount;
+         #endif
+         for (unsigned index = 0; index < mNativeCount; ++index)
+         {
+            const hx::NativeFinalizerRelease &job = mNativeReleases[index];
+            job.release(job.resource, job.auxiliary);
+         }
+         #ifdef ANDROID
+         const auto largeStart = measure ? GcMonotonicNs() : 0;
+         #endif
+         for (unsigned index = 0; index < mLargeCount; ++index)
+            HxFree(mLargeBuffers[index]);
+
+         #ifdef ANDROID
+         const auto end = measure ? GcMonotonicNs() : 0;
+         #endif
+         mLargeBytes = 0;
+         mAdditionalRecycledBytes = 0;
+         mRecycledBytes = 0;
+         mNativeBytes = 0;
+         mLargeCount = 0;
+         mRecycledCount = 0;
+         mNativeCount = 0;
+         mBusy.store(false, std::memory_order_release);
+         mFinished.Set();
+
+         #ifdef ANDROID
+         LogRelease("native_finalizer_free_async", start, largeStart, nativeBytes, nativeCount);
+         LogRelease("large_free_async", largeStart, end, largeBytes, largeCount);
+         #endif
+      }
+   }
+};
+#endif
+
 // #define HXCPP_GC_BIG_BLOCKS
 
 
@@ -94,6 +550,96 @@ enum { gAlwaysMove = false };
 #define __has_builtin(x) 0
 #endif
 namespace {
+struct GcPauseSample;
+#ifdef HX_WINDOWS
+struct GcPauseOutput
+{
+   FILE* file;
+   bool breakdown;
+};
+
+GcPauseOutput OpenGcPauseTimeline()
+{
+   wchar_t path[32768];
+   DWORD length = GetEnvironmentVariableW(L"NOVAFLARE_GC_PAUSE_TIMELINE", path, 32768);
+   if (!length || length >= 32768) return {};
+   FILE* file = _wfopen(path, L"wb");
+   if (!file) return {};
+   wchar_t mode[2]{};
+   const bool breakdown = GetEnvironmentVariableW(L"NOVAFLARE_GC_BREAKDOWN", mode, 2) == 1 && mode[0] == L'1';
+   if (breakdown)
+      fputs(
+         "begin_qpc,end_qpc,qpc_frequency,thread_id,major,force_compact,"
+         "major_requested,generational,full_reclaim,gameplay,gameplay_preparing,mark_passes,defragged,"
+         "rendezvous_ticks,setup_ticks,mark_setup_ticks,roots_ticks,thread_stacks_ticks,mark_traversal_ticks,"
+         "zombies_ticks,finalizers_ticks,mark_tail_ticks,reclaim_ticks,large_sweep_ticks,defrag_ticks,"
+         "heap_prepare_ticks,free_list_ticks,collector_tail_ticks,release_ticks,"
+         "blocks_before,blocks_after,large_bytes_before,large_bytes_after,retained_row_bytes_after,working_budget_bytes_after\n", file);
+   else
+      fputs("begin_qpc,end_qpc,qpc_frequency,thread_id,major,force_compact\n", file);
+   fflush(file);
+   return {file, breakdown};
+}
+
+std::uint64_t GcPauseCounter()
+{
+   LARGE_INTEGER counter;
+   QueryPerformanceCounter(&counter);
+   return static_cast<std::uint64_t>(counter.QuadPart);
+}
+
+struct GcPauseSample
+{
+   std::uint64_t begin, cursor;
+   std::uint64_t rendezvous, setup, markSetup, roots, stacks, traversal, zombies, finalizers, markTail;
+   std::uint64_t reclaim, largeSweep, defrag, heapPrepare, freeList, collectorTail, release;
+   std::uint64_t blocksBefore, blocksAfter, largeBefore, largeAfter, retainedRowBytes, workingBudgetBytes;
+   unsigned markPasses;
+   bool majorRequested, generational, fullReclaim, gameplay, preparing, defragged;
+
+   void Advance(std::uint64_t &phase)
+   {
+      const auto now = GcPauseCounter();
+      phase += now - cursor;
+      cursor = now;
+   }
+};
+
+void WriteDetailedGcPause(FILE* file, const GcPauseSample &sample, bool major, bool forceCompact)
+{
+   LARGE_INTEGER frequency;
+   QueryPerformanceFrequency(&frequency);
+   fprintf(file, "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%lu,%d,%d,"
+      "%d,%d,%d,%d,%d,%u,%d,"
+      "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ","
+      "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ","
+      "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ","
+      "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+      sample.begin, sample.cursor, static_cast<std::uint64_t>(frequency.QuadPart), GetCurrentThreadId(),
+      major ? 1 : 0, forceCompact ? 1 : 0, sample.majorRequested ? 1 : 0, sample.generational ? 1 : 0,
+      sample.fullReclaim ? 1 : 0, sample.gameplay ? 1 : 0, sample.preparing ? 1 : 0,
+      sample.markPasses, sample.defragged ? 1 : 0,
+      sample.rendezvous, sample.setup, sample.markSetup, sample.roots, sample.stacks, sample.traversal,
+      sample.zombies, sample.finalizers, sample.markTail, sample.reclaim, sample.largeSweep, sample.defrag,
+      sample.heapPrepare, sample.freeList, sample.collectorTail, sample.release,
+      sample.blocksBefore, sample.blocksAfter, sample.largeBefore, sample.largeAfter,
+      sample.retainedRowBytes, sample.workingBudgetBytes);
+   fflush(file);
+}
+
+void WriteGcPause(FILE* file, std::uint64_t begin, bool major, bool forceCompact)
+{
+   const auto end = GcPauseCounter();
+   LARGE_INTEGER frequency;
+   QueryPerformanceFrequency(&frequency);
+   fprintf(file, "%llu,%llu,%llu,%lu,%d,%d\n",
+      static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end),
+      static_cast<unsigned long long>(frequency.QuadPart), GetCurrentThreadId(),
+      major ? 1 : 0, forceCompact ? 1 : 0);
+   fflush(file);
+}
+#endif
+
 void DebuggerTrap()
 {
    static bool triggeredOnce = false;
@@ -278,6 +824,14 @@ enum GcMode
 // Start with full gc - since all objects will be new
 static GcMode sGcMode = gcmFull;
 
+#ifdef NOVAFLARE_GC_GENERATIONAL_PREFERENCE
+#ifndef HXCPP_GC_GENERATIONAL
+#error NOVAFLARE_GC_GENERATIONAL_PREFERENCE requires HXCPP_GC_GENERATIONAL
+#endif
+enum GenerationalPreference { gpUnconfigured, gpDisabled, gpEnabled };
+static volatile int sgGenerationalPreference = gpUnconfigured;
+#endif
+
 
 
 #ifndef HXCPP_GC_MOVING
@@ -441,7 +995,8 @@ static void MarkLocalAlloc(LocalAllocator *inAlloc,hx::MarkContext *__inCtx);
 #ifdef HXCPP_VISIT_ALLOCS
 static void VisitLocalAlloc(LocalAllocator *inAlloc,hx::VisitContext *__inCtx);
 #endif
-static void WaitForSafe(LocalAllocator *inAlloc);
+static void RequestSafePoint(LocalAllocator *inAlloc);
+static void WaitForSafe(LocalAllocator *inAlloc, GcThreadWait *longestWait);
 static void ReleaseFromSafe(LocalAllocator *inAlloc);
 static void ClearPooledAlloc(LocalAllocator *inAlloc);
 static void CollectFromThisThread(bool inMajor,bool inForceCompact);
@@ -573,6 +1128,10 @@ MID = HX_ENDIAN_MARK_ID_BYTE = is measured from the object pointer
 
 #define IMMIX_HEADER_PRESERVE       0x00f00000
 
+#if defined(__ANDROID__) && defined(__aarch64__) && !defined(HXCPP_DEBUG) && \
+    HXCPP_GC_DEBUG_LEVEL == 0 && !defined(PROFILE_COLLECT)
+#define HXCPP_FAST_SINGLE_ROW_MARK
+#endif
 
 #define IMMIX_OBJECT_HAS_MOVED 0x000000fe
 
@@ -611,7 +1170,13 @@ typedef hx::QuickVec<hx::Object *> ObjectStack;
 
 typedef HxMutex ThreadPoolLock;
 
+#ifdef HX_WINDOWS
+// The detached workers can finish zeroing during C++ static destruction.
+// Their Win32 synchronization objects are reclaimed with the process.
+static ThreadPoolLock &sThreadPoolLock = *new ThreadPoolLock;
+#else
 static ThreadPoolLock sThreadPoolLock;
+#endif
 
 #if !defined(HX_WINDOWS) && !defined(EMSCRIPTEN) && \
    !defined(__SNC__) && !defined(__ORBIS__)
@@ -637,6 +1202,9 @@ enum ThreadPoolJob
 {
    tpjNone,
    tpjMark,
+   #ifdef HX_WINDOWS
+   tpjResetRowMarks,
+   #endif
    tpjReclaim,
    tpjReclaimFull,
    tpjCountRows,
@@ -653,9 +1221,14 @@ static bool sgThreadPoolAbort = false;
 // Pthreads enters the sleep state while holding a mutex, so it no cost to update
 //  the sleeping state and thereby avoid over-signalling the condition
 bool             sThreadSleeping[MAX_GC_THREADS];
-ThreadPoolSignal sThreadWake[MAX_GC_THREADS];
 bool             sThreadJobDoneSleeping = false;
+#ifdef HX_WINDOWS
+static ThreadPoolSignal *const sThreadWake = new ThreadPoolSignal[MAX_GC_THREADS];
+static ThreadPoolSignal &sThreadJobDone = *new ThreadPoolSignal;
+#else
+ThreadPoolSignal sThreadWake[MAX_GC_THREADS];
 ThreadPoolSignal sThreadJobDone;
+#endif
 
 
 static inline void SignalThreadPool(ThreadPoolSignal &ioSignal, bool sThreadSleeping)
@@ -1104,6 +1677,25 @@ struct BlockDataInfo
          mZeroed = ZEROED_NOT;
    }
 
+   static unsigned int allocationStartIndex(unsigned int starts)
+   {
+      #ifdef _MSC_VER
+      unsigned long index;
+      _BitScanForward(&index, starts);
+      return index;
+      #elif defined(__GNUC__) || defined(__clang__)
+      return __builtin_ctz(starts);
+      #else
+      unsigned int index = 0;
+      while (!(starts & 1u))
+      {
+         starts >>= 1;
+         ++index;
+      }
+      return index;
+      #endif
+   }
+
    template<bool FULL>
    void reclaim(BlockDataStats *outStats)
    {
@@ -1160,39 +1752,19 @@ struct BlockDataInfo
                   unsigned int &starts = allocStart[r];
                   if (starts)
                   {
-                     unsigned int *headerPtr = ((unsigned int *)mPtr->mRow[r]);
-                     #define CHECK_FLAG(i,byteMask) \
-                     { \
-                        unsigned int mask = 1<<i; \
-                        if ( starts & mask ) \
-                        { \
-                           unsigned int header = headerPtr[i]; \
-                           if ( (header & IMMIX_ALLOC_MARK_ID) != hx::gMarkID ) \
-                           { \
-                              starts ^= mask; \
-                              if (!(starts & byteMask)) \
-                                 break; \
-                           } \
-                           else \
-                              usedBytes += sizeof(int) + ((header & IMMIX_ALLOC_SIZE_MASK) >> IMMIX_ALLOC_SIZE_SHIFT); \
-                        } \
+                     const unsigned int *headers = (const unsigned int *)mPtr->mRow[r];
+                     unsigned int liveStarts = 0;
+                     for (unsigned int remaining=starts; remaining; remaining &= remaining - 1)
+                     {
+                        const unsigned int index = allocationStartIndex(remaining);
+                        const unsigned int header = headers[index];
+                        if ((header & IMMIX_ALLOC_MARK_ID) == hx::gMarkID)
+                        {
+                           liveStarts |= 1u << index;
+                           usedBytes += sizeof(int) + ((header & IMMIX_ALLOC_SIZE_MASK) >> IMMIX_ALLOC_SIZE_SHIFT);
+                        }
                      }
-
-                     if (starts & 0x000000ff)
-                        for(int i=0;i<8;i++)
-                           CHECK_FLAG(i,0x000000ff);
-
-                     if (starts & 0x0000ff00)
-                        for(int i=8;i<16;i++)
-                           CHECK_FLAG(i,0x0000ff00);
-
-                     if (starts & 0x00ff0000)
-                        for(int i=16;i<24;i++)
-                           CHECK_FLAG(i,0x00ff0000);
-
-                     if (starts & 0xff000000)
-                        for(int i=24;i<32;i++)
-                           CHECK_FLAG(i,0xff000000);
+                     starts = liveStarts;
                   }
                }
                r++;
@@ -1622,6 +2194,8 @@ struct MarkInfo
    const char *mMember;
 };
 
+enum { ARRAY_MARK_RANGE_JOB = -2, MIN_ARRAY_MARK_RANGE = 8192, ARRAY_MARK_BATCH = 32 };
+
 struct GlobalChunks
 {
    volatile MarkChunk *processList;
@@ -1734,6 +2308,60 @@ struct GlobalChunks
          }
       }
    }
+
+   #ifdef HX_MULTI_THREAD_MARKING
+   bool shareArrayRanges(hx::Object **objects, int length)
+   {
+      const int rangeCount = std::min(length / MIN_ARRAY_MARK_RANGE, sgThreadCount + 1);
+      if (rangeCount < 2)
+         return false;
+
+      const int rangeLength = (length / rangeCount) & ~15;
+      const int firstRangeLength = length - (rangeCount - 1) * rangeLength;
+      MarkChunk *first = 0;
+      MarkChunk *last = 0;
+      for (int offset = 0; offset < length;)
+      {
+         MarkChunk *range = alloc();
+         range->count = ARRAY_MARK_RANGE_JOB;
+         range->arrayBase = objects + offset;
+         range->arrayElements = offset ? rangeLength : firstRangeLength;
+         offset += range->arrayElements;
+         range->next = first;
+         first = range;
+         if (!last)
+            last = range;
+      }
+
+      // Publish the ranges together before waking idle workers.
+      while (true)
+      {
+         MarkChunk *head = (MarkChunk *)processList;
+         last->next = head;
+         if (_hx_atomic_compare_exchange_cast_ptr(&processList, head, first) == head)
+            break;
+      }
+
+      #ifdef PROFILE_THREAD_USAGE
+      _hx_atomic_add(&sThreadChunkPushCount, rangeCount);
+      #endif
+
+      ThreadPoolAutoLock lock(sThreadPoolLock);
+      int remaining = rangeCount;
+      for (int worker = 0; worker < sgThreadCount && remaining; ++worker)
+      {
+         if ((sRunningThreads & (uint64_t(1) << worker)) == 0)
+         {
+            wakeThreadLocked(worker);
+            #ifdef PROFILE_THREAD_USAGE
+            sThreadChunkWakes++;
+            #endif
+            --remaining;
+         }
+      }
+      return true;
+   }
+   #endif
 
    int takeArrayJob(hx::Object **inPtr, int inLen)
    {
@@ -1893,7 +2521,7 @@ struct GlobalChunks
       MarkChunk *result = popJobLocked(0);
       if (result)
       {
-         if (result->count==MarkChunk::OBJ_ARRAY_JOB)
+         if (result->count == MarkChunk::OBJ_ARRAY_JOB || result->count == ARRAY_MARK_RANGE_JOB)
          {
             GCLOG("Popped array job?\n");
             pushJob(result,false);
@@ -1907,6 +2535,35 @@ struct GlobalChunks
 };
 
 GlobalChunks sGlobalChunks;
+
+#if defined(__ANDROID__) && defined(__aarch64__)
+// The collector sets this before starting marker workers and resets it after they join.
+static bool sFullMarkInProgress = false;
+
+static inline bool MarkArrayPairIsScattered(hx::Object *left, hx::Object *right)
+{
+   const auto first = reinterpret_cast<std::uintptr_t>(left);
+   const auto second = reinterpret_cast<std::uintptr_t>(right);
+   return first && second &&
+          (first > second ? first - second : second - first) >= IMMIX_BLOCK_SIZE;
+}
+
+static inline bool ShouldPrefetchMarkArray(hx::Object **objects, int length)
+{
+   return sFullMarkInProgress && length >= 32 &&
+          (MarkArrayPairIsScattered(objects[1], objects[2]) ||
+           MarkArrayPairIsScattered(objects[9], objects[10]));
+}
+
+static inline void PrefetchMarkArrayHeaders(hx::Object **objects, int count)
+{
+   for (int index = 0; index < count; ++index)
+   {
+      if (hx::Object *object = objects[index])
+         __builtin_prefetch(reinterpret_cast<const unsigned int *>(object) - 1, 0, 1);
+   }
+}
+#endif
 
 class MarkContext
 {
@@ -1995,13 +2652,17 @@ public:
     #endif
 
 
+    bool tryPushObj(hx::Object *inObject)
+    {
+       if (marking->count >= MarkChunk::SIZE)
+          return false;
+       marking->push(inObject);
+       return true;
+    }
+
     void pushObj(hx::Object *inObject)
     {
-       if (marking->count < MarkChunk::SIZE)
-       {
-          marking->push(inObject);
-       }
-       else
+       if (!tryPushObj(inObject))
        {
           marking = sGlobalChunks.pushJob(marking,true);
           marking->push(inObject);
@@ -2029,6 +2690,14 @@ public:
 
     void processMarkStack(bool inController = false)
     {
+       #ifdef HX_MULTI_THREAD_MARKING
+       hx::Object **arrayCursor = 0;
+       int arrayRemaining = 0;
+       #if defined(__ANDROID__) && defined(__aarch64__)
+       bool arrayPrefetch = false;
+       #endif
+       #endif
+
        while(true)
        {
           if (!marking || !marking->count)
@@ -2036,8 +2705,30 @@ public:
              #ifdef HX_MULTI_THREAD_MARKING
              if (sgThreadPoolAbort)
              {
+                if (arrayRemaining)
+                {
+                   marking->arrayBase = arrayCursor;
+                   marking->arrayElements = arrayRemaining;
+                   marking->count = ARRAY_MARK_RANGE_JOB;
+                }
                 releaseJobs();
                 return;
+             }
+
+             if (arrayRemaining)
+             {
+                // Traverse the objects already found before scanning another batch.
+                // This keeps most of the new work on the current worker's mark stack.
+                const int count = std::min(arrayRemaining, (int)ARRAY_MARK_BATCH);
+                #if defined(__ANDROID__) && defined(__aarch64__)
+                if (arrayPrefetch && arrayRemaining > count)
+                   PrefetchMarkArrayHeaders(arrayCursor + count,
+                                            std::min(arrayRemaining - count, (int)ARRAY_MARK_BATCH));
+                #endif
+                MarkObjectArray(arrayCursor, count, this);
+                arrayCursor += count;
+                arrayRemaining -= count;
+                continue;
              }
              #endif
 
@@ -2048,14 +2739,28 @@ public:
              if (!marking)
                 break;
 
-             if (marking->count==MarkChunk::OBJ_ARRAY_JOB)
+             #ifdef HX_MULTI_THREAD_MARKING
+             if (marking->count == ARRAY_MARK_RANGE_JOB)
              {
-                int n = marking->arrayElements;
-                hx::Object **elems = marking->arrayBase;
+                arrayCursor = marking->arrayBase;
+                arrayRemaining = marking->arrayElements;
+                #if defined(__ANDROID__) && defined(__aarch64__)
+                arrayPrefetch = ShouldPrefetchMarkArray(arrayCursor, arrayRemaining);
+                if (arrayPrefetch)
+                   PrefetchMarkArrayHeaders(arrayCursor, std::min(arrayRemaining, (int)ARRAY_MARK_BATCH));
+                #endif
                 marking->count = 0;
-                MarkObjectArray(elems, n, this);
                 continue;
              }
+             if (marking->count == MarkChunk::OBJ_ARRAY_JOB)
+             {
+                hx::Object **objects = marking->arrayBase;
+                const int length = marking->arrayElements;
+                marking->count = 0;
+                MarkObjectArray(objects, length, this);
+                continue;
+             }
+             #endif
           }
 
           while(marking)
@@ -2244,10 +2949,17 @@ void MarkAllocUnchecked(void *inPtr,hx::MarkContext *__inCtx)
    }
 }
 
+#ifdef HXCPP_FAST_SINGLE_ROW_MARK
+static __attribute__((noinline))
+void MarkObjectAllocWithHeader(hx::Object *inPtr,hx::MarkContext *__inCtx,unsigned int flags)
+#else
 void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
+#endif
 {
    size_t ptr_i = ((size_t)inPtr)-sizeof(int);
+   #ifndef HXCPP_FAST_SINGLE_ROW_MARK
    unsigned int flags =  *((unsigned int *)ptr_i);
+   #endif
    #ifdef HXCPP_GC_NURSERY
    if (!(flags & 0xff000000))
    {
@@ -2354,31 +3066,75 @@ void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
    }
 }
 
+#ifdef HXCPP_FAST_SINGLE_ROW_MARK
+void MarkObjectAllocUnchecked(hx::Object *inPtr,hx::MarkContext *__inCtx)
+{
+   const size_t header = reinterpret_cast<size_t>(inPtr) - sizeof(unsigned int);
+   const unsigned int flags = *reinterpret_cast<const unsigned int *>(header);
+   if (sFullMarkInProgress &&
+       (flags & (IMMIX_ALLOC_IS_CONTAINER | IMMIX_ALLOC_ROW_COUNT)) ==
+          (IMMIX_ALLOC_IS_CONTAINER | 1) &&
+       (flags & IMMIX_ALLOC_MARK_ID) && __inCtx->tryPushObj(inPtr))
+   {
+      // This chunk remains private to the marker until it is published.
+      reinterpret_cast<unsigned char *>(inPtr)[HX_ENDIAN_MARK_ID_BYTE] = gByteMarkID;
+      char *block = reinterpret_cast<char *>(header & IMMIX_BLOCK_BASE_MASK);
+      block[(header & IMMIX_BLOCK_OFFSET_MASK) >> IMMIX_LINE_BITS] = 1;
+      return;
+   }
+   MarkObjectAllocWithHeader(inPtr,__inCtx,flags);
+}
+#endif
+
+
+static inline void MarkArrayObject(hx::Object *object,hx::MarkContext *context,const unsigned int &markMask)
+{
+   if (object
+       #ifdef EMSCRIPTEN
+       && !(((size_t)object) & 3)
+       #endif
+       && !(((const unsigned int *)object)[-1] & markMask))
+      MarkObjectAllocUnchecked(object,context);
+}
 
 void MarkObjectArray(hx::Object **inPtr, int inLength, hx::MarkContext *__inCtx)
 {
-   hx::Object *tmp;
+   #if defined(__ANDROID__) && defined(__aarch64__)
+   // The collector sets the mask before starting this round's marker workers.
+   const unsigned int markMask = gPrevMarkIdMask;
+   #else
+   const unsigned int &markMask = gPrevMarkIdMask;
+   #endif
 
    int extra = inLength & 0x0f;
    for(int i=0;i<extra;i++)
-      if (inPtr[i]) MarkObjectAlloc(inPtr[i],__inCtx);
+      MarkArrayObject(inPtr[i],__inCtx,markMask);
    if (inLength==extra)
       return;
 
    inLength -= extra;
    hx::Object **ptrI = inPtr + extra;
    hx::Object **end = ptrI + inLength;
+   #if defined(__ANDROID__) && defined(__aarch64__)
+   // Batched array ranges already decided whether to prefetch in the mark loop.
+   const bool prefetch = inLength >= 64 && ShouldPrefetchMarkArray(ptrI, inLength);
+   #endif
 
 
-   #define MARK_PTR_I \
-   tmp = *ptrI++; \
-   if (tmp) MarkObjectAlloc(tmp,__inCtx);
+   #define MARK_PTR_I MarkArrayObject(*ptrI++,__inCtx,markMask)
 
 
 
    #ifdef HX_MULTI_THREAD_MARKING
    if (sAllThreads && inLength>4096)
    {
+      if (sGlobalChunks.shareArrayRanges(ptrI, inLength))
+         return;
+
+      #if defined(__ANDROID__) && defined(__aarch64__)
+      if (prefetch)
+         PrefetchMarkArrayHeaders(ptrI, 16);
+      #endif
       hx::Object **dishOffEnd = end - 4096;
       while(ptrI<end)
       {
@@ -2389,6 +3145,10 @@ void MarkObjectArray(hx::Object **inPtr, int inLength, hx::MarkContext *__inCtx)
          }
          else
          {
+            #if defined(__ANDROID__) && defined(__aarch64__)
+            if (prefetch && end - ptrI > 16)
+               PrefetchMarkArrayHeaders(ptrI + 16, 16);
+            #endif
             MARK_PTR_I;
             MARK_PTR_I;
             MARK_PTR_I;
@@ -2414,8 +3174,16 @@ void MarkObjectArray(hx::Object **inPtr, int inLength, hx::MarkContext *__inCtx)
    else
    #endif
    {
+      #if defined(__ANDROID__) && defined(__aarch64__)
+      if (prefetch)
+         PrefetchMarkArrayHeaders(ptrI, 16);
+      #endif
       while(ptrI<end)
       {
+         #if defined(__ANDROID__) && defined(__aarch64__)
+         if (prefetch && end - ptrI > 16)
+            PrefetchMarkArrayHeaders(ptrI + 16, 16);
+         #endif
          MARK_PTR_I;
          MARK_PTR_I;
          MARK_PTR_I;
@@ -2437,6 +3205,7 @@ void MarkObjectArray(hx::Object **inPtr, int inLength, hx::MarkContext *__inCtx)
          MARK_PTR_I;
       }
    }
+   #undef MARK_PTR_I
 }
 
 void MarkStringArray(String *inPtr, int inLength, hx::MarkContext *__inCtx)
@@ -2584,8 +3353,13 @@ typedef hx::UnorderedMap<hx::Object *,hx::finalizer> FinalizerMap;
 FILE_SCOPE FinalizerMap sFinalizerMap;
 
 typedef void (*HaxeFinalizer)(Dynamic);
+#ifdef ANDROID
+typedef std::unordered_map<hx::Object *,HaxeFinalizer> HaxeFinalizerMap;
+#else
 typedef hx::UnorderedMap<hx::Object *,HaxeFinalizer> HaxeFinalizerMap;
+#endif
 FILE_SCOPE HaxeFinalizerMap sHaxeFinalizerMap;
+FILE_SCOPE std::uint64_t sHaxeFinalizerVersion = 0;
 
 hx::QuickVec<int> sFreeObjectIds;
 typedef hx::UnorderedMap<hx::Object *,int> ObjectIdMap;
@@ -2739,35 +3513,103 @@ static int localAllocs;
 static int rootObjects;
 static int rootAllocs;
 
-void RunFinalizers()
+static void RunHaxeFinalizers(GcMarkTiming *timing)
+{
+   #ifdef ANDROID
+   GcFinalizerTiming *detail = timing && timing->detailed ? &timing->finalizerDetail : nullptr;
+   const auto haxeStart = detail ? GcMonotonicNs() : 0;
+   #endif
+   for (auto next = sHaxeFinalizerMap.begin(); next != sHaxeFinalizerMap.end();)
+   {
+      const auto current = next++;
+      hx::Object *obj = current->first;
+      if (((unsigned char *)obj)[HX_ENDIAN_MARK_ID_BYTE] == gByteMarkID)
+         continue;
+
+      const std::uint64_t version = sHaxeFinalizerVersion;
+      const HaxeFinalizer callback = current->second;
+      ++finalizerCount;
+      #ifdef ANDROID
+      const bool sample = detail && ((detail->haxeCalls++ & 31u) == 0);
+      const auto callbackStart = sample ? GcMonotonicNs() : 0;
+      #endif
+      callback(obj);
+      #ifdef ANDROID
+      if (sample)
+         detail->AddHaxeCallbackSample(reinterpret_cast<const void *>(callback), GcElapsedNs(callbackStart));
+      #endif
+
+      // A callback can replace registrations and invalidate the saved iterators.
+      if (version != sHaxeFinalizerVersion)
+      {
+         sHaxeFinalizerMap.erase(obj);
+         next = sHaxeFinalizerMap.begin();
+      }
+      else
+         sHaxeFinalizerMap.erase(current);
+   }
+   #ifdef ANDROID
+   if (detail)
+      detail->haxeNs += GcElapsedNs(haxeStart);
+   #endif
+}
+
+void RunFinalizers(GcMarkTiming *timing)
 {
    finalizerCount = 0;
 
+   #ifdef ANDROID
+   GcFinalizerTiming *detail = timing && timing->detailed ? &timing->finalizerDetail : nullptr;
+   const auto internalStart = detail ? GcMonotonicNs() : 0;
+   #endif
    FinalizerList &list = *sgFinalizers;
    int idx = 0;
    while(idx<list.size())
    {
       InternalFinalizer *f = list[idx];
-      if (!f->mValid)
+      if (f->mValid && ((unsigned char *)f->mObject)[HX_ENDIAN_MARK_ID_BYTE] == gByteMarkID)
       {
-         list.qerase(idx);
-         delete f;
+         ++idx;
+         continue;
       }
-      else if (((unsigned char *)(f->mObject))[HX_ENDIAN_MARK_ID_BYTE] != gByteMarkID)
+
+      #ifdef ANDROID
+      // Sample one record per 32 removals to keep clock reads off the common path.
+      const bool sample = detail && ((detail->internalDeletes++ & 31u) == 0);
+      #endif
+      if (f->mValid && f->mFinalizer)
       {
-         if (f->mFinalizer)
+         #ifdef ANDROID
+         const auto callbackStart = sample ? GcMonotonicNs() : 0;
+         #endif
+         f->mFinalizer(f->mObject);
+         ++finalizerCount;
+         #ifdef ANDROID
+         if (sample)
          {
-            f->mFinalizer(f->mObject);
-            finalizerCount++;
+            detail->sampledCallbackNs += GcElapsedNs(callbackStart);
+            ++detail->callbackSamples;
          }
-         list.qerase(idx);
-         delete f;
+         #endif
       }
-      else
+
+      list.qerase(idx);
+      #ifdef ANDROID
+      const auto deleteStart = sample ? GcMonotonicNs() : 0;
+      #endif
+      delete f;
+      #ifdef ANDROID
+      if (sample)
       {
-         idx++;
+         detail->sampledDeleteNs += GcElapsedNs(deleteStart);
+         ++detail->deleteSamples;
       }
+      #endif
    }
+   #ifdef ANDROID
+   if (detail)
+      detail->internalNs += GcElapsedNs(internalStart);
+   #endif
 
    idx = 0;
    while(idx<sFinalizableList.size())
@@ -2802,22 +3644,7 @@ void RunFinalizers()
    }
 
 
-   for(HaxeFinalizerMap::iterator i=sHaxeFinalizerMap.begin(); i!=sHaxeFinalizerMap.end(); )
-   {
-      hx::Object *obj = i->first;
-      HaxeFinalizerMap::iterator next = i;
-      ++next;
-
-      unsigned char mark = ((unsigned char *)obj)[HX_ENDIAN_MARK_ID_BYTE];
-      if ( mark!=gByteMarkID )
-      {
-         finalizerCount++;
-         (*i->second)(obj);
-         sHaxeFinalizerMap.erase(i);
-      }
-
-      i = next;
-   }
+   RunHaxeFinalizers(timing);
 
    MEM_STAMP(hx::tFinalizers);
 
@@ -2932,10 +3759,16 @@ void  GCSetHaxeFinalizer( hx::Object *obj, HaxeFinalizer f )
    {
       HaxeFinalizerMap::iterator i = sHaxeFinalizerMap.find(obj);
       if (i!=sHaxeFinalizerMap.end())
+      {
          sHaxeFinalizerMap.erase(i);
+         ++sHaxeFinalizerVersion;
+      }
    }
    else
+   {
       sHaxeFinalizerMap[obj] = f;
+      ++sHaxeFinalizerVersion;
+   }
 }
 
 void GCDoNotKill(hx::Object *inObj)
@@ -3256,6 +4089,10 @@ public:
       mCurrentRowsInUse = 0;
       mAllBlocksCount = 0;
       mGenerationalRetainEstimate = 0.5;
+      #ifdef HXCPP_GC_GENERATIONAL
+      mPreviousAllocationGcWhileDisabled = false;
+      mGrowHeapBeforeYoungCollection = false;
+      #endif
       for(int p=0;p<LOCAL_POOL_SIZE;p++)
          mLocalPool[p] = 0;
 
@@ -3609,6 +4446,15 @@ public:
       }
       #endif
 
+      int n = 1<<IMMIX_BLOCK_GROUP_BITS;
+      // The free index can be rebuilt by a normal collection. Its spare slots
+      // are separate from the memory available for allocating blocks.
+      if (!mFreeBlocks.hasExtraCapacity(n))
+      {
+         outForceCompact = false;
+         return false;
+      }
+
       // Find spare group...
       int gid = -1;
       for(int i=0;i<gAllocGroups.size();i++)
@@ -3628,10 +4474,7 @@ public:
          gAllocGroups[gid].alloc = 0;
       }
 
-      int n = 1<<IMMIX_BLOCK_GROUP_BITS;
-
-
-      if (!mAllBlocks.safeReserveExtra(n) || !mFreeBlocks.hasExtraCapacity(n))
+      if (!mAllBlocks.safeReserveExtra(n))
       {
          outForceCompact = true;
          return false;
@@ -3724,13 +4567,15 @@ public:
              GetWorkingMemory() < sgGameplayGcMaxWorkingMemory;
    }
 
-   bool allowMoreBlocks()
+   bool canGrowHeapForAllocation()
    {
+      if (!sgInternalEnable)
+         return true;
       #ifdef HXCPP_GC_GENERATIONAL
-      return sGcMode==gcmFull;
-      #else
-      return true;
+      if (sGcMode != gcmFull && !mGrowHeapBeforeYoungCollection)
+         return false;
       #endif
+      return GetWorkingMemory() < sWorkingMemorySize;
    }
 
    void repoolReclaimedBlock(BlockDataInfo *block)
@@ -3762,6 +4607,11 @@ public:
             continue;
          }
 
+         #ifdef ANDROID
+         // Android may allocate emulated TLS on its first access.
+         pendingGcPauses.count = 0;
+         #endif
+
          #ifndef HXCPP_SINGLE_THREADED_APP
          hx::EnterGCFreeZone();
          gThreadStateChangeLock->Lock();
@@ -3771,7 +4621,7 @@ public:
          #endif
 
          bool forceCompact = false;
-         if (!result && allowMoreBlocks() && (!sgInternalEnable || GetWorkingMemory()<sWorkingMemorySize))
+         if (!result && canGrowHeapForAllocation())
          {
             if (AllocMoreBlocks(forceCompact,false))
                result = GetNextFree(inRequiredBytes);
@@ -3783,9 +4633,12 @@ public:
             result = GetNextFree(inRequiredBytes);
          }
 
-         if (!result && canGrowGameplayHeap())
+         if (!result && (canGrowGameplayHeap() || (!forceCompact && canGrowHeapForAllocation())))
          {
-            if (AllocMoreBlocks(forceCompact,false))
+            // A collection can refresh the free-block index and increase the
+            // heap target. Use that space before requesting a compacting pass.
+            bool retryNeedsCompact = false;
+            if (AllocMoreBlocks(retryNeedsCompact,false))
                result = GetNextFree(inRequiredBytes);
          }
 
@@ -3832,8 +4685,10 @@ public:
          gThreadStateChangeLock->Unlock();
          #endif
 
-
          result->zeroAndUnlock();
+         #ifdef ANDROID
+         pendingGcPauses.Log();
+         #endif
 
          // After zero/reclaim, it might be that the hole size is smaller than we thought.
          if (result->mMaxHoleSize>=inRequiredBytes)
@@ -4412,8 +5267,18 @@ public:
 
    void ClearRowMarks()
    {
-      for(int i=0;i<mAllBlocks.size();i++)
-         mAllBlocks[i]->clearRowMarks();
+      const int blockCount = mAllBlocks.size();
+      #ifdef HX_WINDOWS
+      if (MAX_GC_THREADS > 1 && blockCount >= 4 * BLOCKS_PER_ROW_RESET_JOB)
+      {
+         const int workerJobs = (blockCount - 1) / BLOCKS_PER_ROW_RESET_JOB;
+         StartThreadJobs(tpjResetRowMarks, workerJobs, false, -1, true);
+         ClearRowMarksAsync();
+         StopThreadJobs(false);
+         return;
+      }
+      #endif
+      ClearRowMarkRange(0, blockCount);
    }
 
 
@@ -4506,15 +5371,42 @@ public:
       }
    }
 
+   void ClearRowMarkRange(int firstBlock, int endBlock)
+   {
+      for (int blockId = firstBlock; blockId < endBlock; ++blockId)
+         mAllBlocks[blockId]->clearRowMarks();
+   }
+
+   #ifdef HX_WINDOWS
+   enum { BLOCKS_PER_ROW_RESET_JOB = 128 };
+
+   void ClearRowMarksAsync()
+   {
+      const int blockCount = mAllBlocks.size();
+      for (;;)
+      {
+         const int firstBlock = _hx_atomic_add(&mThreadJobId, BLOCKS_PER_ROW_RESET_JOB);
+         if (firstBlock >= blockCount)
+            return;
+         ClearRowMarkRange(firstBlock, std::min(firstBlock + BLOCKS_PER_ROW_RESET_JOB, blockCount));
+      }
+   }
+   #endif
+
+   enum { BLOCKS_PER_ROW_COUNT_JOB = 1 << IMMIX_BLOCK_GROUP_BITS };
+
    void CountAsync(BlockDataStats &outStats)
    {
-      while(!sgThreadPoolAbort)
+      const int blockCount = mAllBlocks.size();
+      while (!sgThreadPoolAbort)
       {
-         int blockId = _hx_atomic_add(&mThreadJobId, 1);
-         if (blockId>=mAllBlocks.size())
+         const int firstBlock = _hx_atomic_add(&mThreadJobId, BLOCKS_PER_ROW_COUNT_JOB);
+         const int endBlock = std::min(firstBlock + BLOCKS_PER_ROW_COUNT_JOB, blockCount);
+         if (firstBlock >= endBlock)
             break;
 
-         mAllBlocks[blockId]->countRowsIfNeeded(outStats);
+         for (int blockId = firstBlock; blockId < endBlock; ++blockId)
+            mAllBlocks[blockId]->countRowsIfNeeded(outStats);
       }
    }
 
@@ -4689,6 +5581,11 @@ public:
          {
             if (sgThreadPoolJob==tpjReclaimFull || sgThreadPoolJob==tpjReclaim)
                ReclaimAsync(sThreadBlockDataStats[inId]);
+
+            #ifdef HX_WINDOWS
+            else if (sgThreadPoolJob==tpjResetRowMarks)
+               ClearRowMarksAsync();
+            #endif
 
             else if (sgThreadPoolJob==tpjCountRows)
                CountAsync(sThreadBlockDataStats[inId]);
@@ -4868,8 +5765,17 @@ public:
    double tMarkLocal;
    double tMarkLocalEnd;
    double tMarked;
-   void MarkAll(bool inGenerational)
+   void MarkAll(bool inGenerational, GcPauseSample *pause, GcMarkTiming *timing)
    {
+      #if defined(__ANDROID__) && defined(__aarch64__)
+      hx::sFullMarkInProgress = !inGenerational;
+      #endif
+      #ifdef ANDROID
+      const std::uint64_t markStartNs = GcMonotonicNs();
+      if (timing->detailed)
+         timing->heapBlocks = mAllBlocks.size();
+      #endif
+
       if (!inGenerational)
       {
          hx::gPrevByteMarkID = hx::gByteMarkID;
@@ -4910,6 +5816,18 @@ public:
          ClearBlockMarks();
       }
 
+      #ifdef HX_WINDOWS
+      if (pause)
+      {
+         pause->markPasses++;
+         pause->Advance(pause->markSetup);
+      }
+      #endif
+      #ifdef ANDROID
+      if (timing->detailed)
+         timing->resetMarksNs += GcElapsedNs(markStartNs);
+      #endif
+
       MEM_STAMP(tMarkInit);
 
       #ifdef PROFILE_THREAD_USAGE
@@ -4921,7 +5839,14 @@ public:
 
       mMarker.init();
 
+      #ifdef ANDROID
+      const auto classStaticsStart = timing->detailed ? GcMonotonicNs() : 0;
+      #endif
       hx::MarkClassStatics(&mMarker);
+      #ifdef ANDROID
+      if (timing->detailed)
+         timing->classStaticsNs += GcElapsedNs(classStaticsStart);
+      #endif
 
       {
       hx::AutoMarkPush info(&mMarker,"Roots","root");
@@ -4958,21 +5883,38 @@ public:
          hx::MarkObjectAlloc(hx::sZombieList[i] , &mMarker );
       } // automark
 
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->roots);
+      #endif
       MEM_STAMP(tMarkLocal);
       hx::localCount = 0;
 
       mMarker.isGenerational = inGenerational;
 
       // Mark local stacks
+      #ifdef ANDROID
+      const auto stackMarkStart = timing->detailed ? GcMonotonicNs() : 0;
+      #endif
       for(int i=0;i<mLocalAllocs.size();i++)
          MarkLocalAlloc(mLocalAllocs[i] , &mMarker);
+      #ifdef ANDROID
+      if (timing->detailed)
+         timing->localStacksNs += GcElapsedNs(stackMarkStart);
+      #endif
 
       #ifdef PROFILE_COLLECT
       hx::localObjects = sObjectMarks;
       hx::localAllocs = sAllocMarks;
       #endif
 
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->stacks);
+      #endif
       MEM_STAMP(tMarkLocalEnd);
+
+      #ifdef ANDROID
+      const auto traceObjectsStart = timing->detailed ? GcMonotonicNs() : 0;
+      #endif
 
       #ifdef HX_MULTI_THREAD_MARKING
          mMarker.releaseJobs();
@@ -4989,11 +5931,41 @@ public:
 
 
 
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->traversal);
+      #endif
       MEM_STAMP(tMarked);
 
       hx::FindZombies(mMarker);
+      #if defined(__ANDROID__) && defined(__aarch64__)
+      hx::sFullMarkInProgress = false;
+      #endif
 
-      hx::RunFinalizers();
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->zombies);
+      #endif
+
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->finalizers);
+      #endif
+      #ifdef ANDROID
+      const std::uint64_t finalizerStartNs = GcMonotonicNs();
+      if (traceObjectsStart && finalizerStartNs >= traceObjectsStart)
+         timing->traceObjectsNs += finalizerStartNs - traceObjectsStart;
+      #endif
+      hx::RunFinalizers(timing);
+      #ifdef ANDROID
+      const std::uint64_t markEndNs = GcMonotonicNs();
+      if (markStartNs && finalizerStartNs >= markStartNs && markEndNs >= finalizerStartNs)
+      {
+         timing->totalNs += markEndNs - markStartNs;
+         timing->finalizerNs += markEndNs - finalizerStartNs;
+         timing->finalizerCalls += hx::finalizerCount;
+         ++timing->passes;
+      }
+      else
+         timing->valid = false;
+      #endif
 
       #ifdef HXCPP_GC_VERIFY
       for(int i=0;i<mAllBlocks.size();i++)
@@ -5006,6 +5978,9 @@ public:
          GCLOG("********* Watch mark : %p %08x\n",*watch, ((unsigned int *)*watch)[-1]);
          GCLOG(" ******** is marked  : %d\n", (((unsigned char *)(*watch))[HX_ENDIAN_MARK_ID_BYTE]== gByteMarkID));
       }
+      #endif
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->markTail);
       #endif
    }
 
@@ -5034,9 +6009,39 @@ public:
    }
    #endif
 
+   #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+   bool DeferNativeFinalizer(const hx::NativeFinalizerRelease &release)
+   {
+      return mStageNativeFinalizers && mDeferredFrees.TryStageNative(release);
+   }
+   #endif
+
    void Collect(bool inMajor, bool inForceCompact, bool inLocked,bool inFreeIsFragged)
    {
+      #ifdef HX_WINDOWS
+      static const auto pauseTimeline = OpenGcPauseTimeline();
+      const bool majorRequested = inMajor;
+      #endif
       double gameplayPauseStart = __hxcpp_time_stamp();
+      GcMarkTiming *markTiming = nullptr;
+      GcThreadWait *longestWait = nullptr;
+      #ifdef ANDROID
+      const bool logAllPauses = LogAllAndroidGcPauses();
+      GcPauseTiming pauseTiming = {};
+      pauseTiming.mark.valid = true;
+      pauseTiming.mark.detailed = logAllPauses;
+      markTiming = &pauseTiming.mark;
+      longestWait = &pauseTiming.longestWait;
+      pauseTiming.automaticGcEnabled = sgInternalEnable;
+      pauseTiming.majorRequested = inMajor;
+      pauseTiming.allocationPressure = inFreeIsFragged;
+      pauseTiming.predictedYoungFillPermille = -1;
+      pauseTiming.predictedYoungFillAtTargetPermille = -1;
+      pauseTiming.pauseStartNs = GcMonotonicNs();
+      #endif
+      #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+      const bool waitForDeferredFrees = inMajor || inForceCompact;
+      #endif
       bool protectGameplayPause = sgGameplayGcMode && !sgGameplayGcPreparing;
       if (protectGameplayPause && inMajor && !inForceCompact)
       {
@@ -5069,6 +6074,20 @@ public:
       }
       #endif
 
+      GcPauseSample *pause = nullptr;
+      #ifdef HX_WINDOWS
+      GcPauseSample sample;
+      const auto pauseStarted = pauseTimeline.file ? GcPauseCounter() : 0;
+      if (pauseTimeline.breakdown)
+      {
+         sample = {};
+         pause = &sample;
+         pause->begin = pause->cursor = pauseStarted;
+         pause->majorRequested = majorRequested;
+         pause->gameplay = sgGameplayGcMode != 0;
+         pause->preparing = sgGameplayGcPreparing != 0;
+      }
+      #endif
       STAMP(t0)
 
       // We are the collector - all must wait for us
@@ -5079,14 +6098,37 @@ public:
       if (!inLocked)
          gThreadStateChangeLock->Lock();
 
+      // Let every active allocator reach a safe point while we wait for the
+      // first thread. The thread-state lock still guards the whole pause.
       for(int i=0;i<mLocalAllocs.size();i++)
          if (mLocalAllocs[i]!=this_local)
-            WaitForSafe(mLocalAllocs[i]);
+            RequestSafePoint(mLocalAllocs[i]);
+
+      for(int i=0;i<mLocalAllocs.size();i++)
+         if (mLocalAllocs[i]!=this_local)
+            WaitForSafe(mLocalAllocs[i], longestWait);
       #endif
 
+      #ifdef HX_WINDOWS
+      if (pause)
+      {
+         pause->Advance(pause->rendezvous);
+         pause->blocksBefore = mAllBlocks.size();
+         pause->largeBefore = mLargeAllocated;
+      }
+      #endif
+      #ifdef ANDROID
+      pauseTiming.threadsReadyNs = GcMonotonicNs();
+      #endif
       sgIsCollecting = true;
 
       StopThreadJobs(true);
+      #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+      if (waitForDeferredFrees)
+         mDeferredFrees.Wait();
+      const bool stageNativeFinalizers = !waitForDeferredFrees && mDeferredFrees.CanStage();
+      mStageNativeFinalizers = stageNativeFinalizers;
+      #endif
       #ifdef HXCPP_DEBUG
       sgAllocsSinceLastSpam = 0;
       #endif
@@ -5115,8 +6157,14 @@ public:
       size_t freeFraggedRows = 0; 
       if (inFreeIsFragged)
       {
-         for(int i=mNextFreeBlockOfSize[0]; i<mFreeBlocks.size(); i++)
-            freeFraggedRows += mFreeBlocks[i]->GetFreeRows();
+         for (int blockIndex = mNextFreeBlockOfSize[0]; blockIndex < mFreeBlocks.size(); ++blockIndex)
+         {
+            const BlockDataInfo *block = mFreeBlocks[blockIndex];
+            // Claimed blocks are recounted after marking. Their old free-row
+            // counts can include rows that now hold live objects.
+            if (!block->mOwned)
+               freeFraggedRows += block->GetFreeRows();
+         }
       }
 
       // Now all threads have mTopOfStack & mBottomOfStack set.
@@ -5140,6 +6188,19 @@ public:
 
       hx::QuickVec<hx::Object *> rememberedSet;
       generational = !inMajor && !inForceCompact && sGcMode == gcmGenerational;
+      const bool automaticGcEnabled = sgInternalEnable;
+      // If allocation pressure already forced a collection while automatic
+      // GC was disabled, the next allocation collection can reclaim old rows
+      // in one mark pass. Gameplay still uses its existing pause policy.
+      if (generational && inFreeIsFragged && automaticGcEnabled &&
+          mPreviousAllocationGcWhileDisabled && !protectGameplayPause)
+      {
+         generational = false;
+         #ifdef ANDROID
+         pauseTiming.fullMarkAfterDisabledAllocationGc = true;
+         #endif
+      }
+      mPreviousAllocationGcWhileDisabled = inFreeIsFragged && !automaticGcEnabled;
       if (sGcMode==gcmGenerational)
       {
          hx::sGlobalChunks.copyPointers(rememberedSet,!generational);
@@ -5151,9 +6212,15 @@ public:
       }
       #endif
 
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->setup);
+      #endif
       STAMP(t1)
 
-      MarkAll(generational);
+      #ifdef ANDROID
+      pauseTiming.markingStartNs = GcMonotonicNs();
+      #endif
+      MarkAll(generational, pause, markTiming);
 
       #ifdef HX_GC_VERIFY_GENERATIONAL
       {
@@ -5162,7 +6229,10 @@ public:
          #endif
          sGcVerifyGenerational = true;
          sgTimeToNextTableUpdate--;
-         MarkAll(false);
+         #ifdef HX_WINDOWS
+         if (pause) pause->Advance(pause->markTail);
+         #endif
+         MarkAll(false, pause, markTiming);
          sGcVerifyGenerational = false;
          #ifdef SHOW_MEM_EVENTS
          GCLOG("] verify generational\n");
@@ -5170,6 +6240,9 @@ public:
       }
       #endif
 
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->markTail);
+      #endif
       STAMP(t2)
 
 
@@ -5190,12 +6263,13 @@ public:
        This reduces the stall time, but adds a bit of background cpu usage
        Might be good to just countRows for non-generational too
       */
+      constexpr double maxYoungHeapOccupancy = 0.85;
       if (!full && generational)
       {
          countRows(stats);
          size_t currentRows = stats.rowsInUse + stats.fraggedRows + freeFraggedRows;
          double filled = (double)(currentRows) / (double)(mAllBlocks.size()*IMMIX_USEFUL_LINES);
-         if (filled>0.85)
+         if (filled > maxYoungHeapOccupancy)
          {
             // Failure of generational estimation
             int retained = currentRows - mRowsInUse;
@@ -5224,7 +6298,10 @@ public:
             #endif
 
             generational = false;
-            MarkAll(generational);
+            #ifdef HX_WINDOWS
+            if (pause) pause->Advance(pause->reclaim);
+            #endif
+            MarkAll(generational, pause, markTiming);
 
             sgTimeToNextTableUpdate--;
             full = sgTimeToNextTableUpdate<=0;
@@ -5249,7 +6326,7 @@ public:
 
 
       #ifdef HXCPP_GC_MOVING
-      if (!full)
+      if (!full && (!protectGameplayPause || inForceCompact))
       {
          double useRatio = (double)(mRowsInUse<<IMMIX_LINE_BITS) / (sWorkingMemorySize);
          #if defined(SHOW_FRAGMENTATION) || defined(SHOW_MEM_EVENTS)
@@ -5298,6 +6375,14 @@ public:
 
       size_t bytesInUse = mRowsInUse<<IMMIX_LINE_BITS;
 
+      #ifdef HX_WINDOWS
+      if (pause)
+      {
+         pause->Advance(pause->reclaim);
+         pause->generational = generational;
+         pause->fullReclaim = full;
+      }
+      #endif
       STAMP(t3)
 
 
@@ -5308,12 +6393,68 @@ public:
 
       // Sweep large
 
-      // Manage recycle size ?
-      //  clear old frames recycle objects
+      #ifdef ANDROID
+      pauseTiming.largeSweepStartNs = GcMonotonicNs();
+      #endif
+      #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+      const bool stageLargeFrees = !waitForDeferredFrees && mDeferredFrees.CanStage();
+      #endif
+
+      const auto freeLarge = [&](unsigned int *blob, bool recycled) {
+         #ifdef ANDROID
+         if (logAllPauses)
+         {
+            pauseTiming.largeFree.Free(blob, recycled);
+            return;
+         }
+         #endif
+         HxFree(blob);
+      };
+
+      const auto releaseLarge = [&](unsigned int *blob, bool recycled) {
+         #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+         const auto kind = recycled ? DeferredGcFrees::LargeRelease::Recycled : DeferredGcFrees::LargeRelease::Direct;
+         if (stageLargeFrees && inFreeIsFragged && mDeferredFrees.TryStageLarge(blob, kind))
+            return;
+         #endif
+         freeLarge(blob, recycled);
+      };
+
+      const auto releaseRecycled = [&](hx::QuickVec<unsigned int *> &buffers, bool additional) {
+         for (int index = 0; index < buffers.size(); ++index)
+         {
+            #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+            if (additional && mDeferredFrees.TryStageLarge(buffers[index], DeferredGcFrees::LargeRelease::AdditionalRecycled))
+               continue;
+            #endif
+            freeLarge(buffers[index], true);
+         }
+         buffers.setSize(0);
+      };
       int l2 = largeObjectRecycle.size();
-      for(int i=0;i<largeObjectRecycle.size();i++)
-         HxFree(largeObjectRecycle[i]);
-      largeObjectRecycle.setSize(0);
+      #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+      if (stageLargeFrees)
+      {
+         mExpiredLargeRecycle.swap(largeObjectRecycle);
+         if (inFreeIsFragged)
+         {
+            // Keep the original ordering and budget for large releases.
+            // Only the newly eligible buffers wait until after the sweep.
+            int remaining = 0;
+            for (int index = 0; index < mExpiredLargeRecycle.size(); ++index)
+            {
+               unsigned int *blob = mExpiredLargeRecycle[index];
+               if (DeferredGcFrees::IsLargeRelease(blob))
+                  releaseLarge(blob, true);
+               else
+                  mExpiredLargeRecycle[remaining++] = blob;
+            }
+            mExpiredLargeRecycle.setSize(remaining);
+         }
+      }
+      else
+      #endif
+         releaseRecycled(largeObjectRecycle, false);
 
       size_t recycleRemaining = 0;
       #ifdef RECYCLE_LARGE
@@ -5337,9 +6478,7 @@ public:
                largeObjectRecycle.push(blob);
             }
             else
-            {
-               HxFree(blob);
-            }
+               releaseLarge(blob, false);
 
             mLargeList.qerase(idx);
          }
@@ -5347,16 +6486,40 @@ public:
             idx++;
       }
 
+      #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+      if (stageLargeFrees)
+         releaseRecycled(mExpiredLargeRecycle, DeferredGcFrees::HasAdditionalRecycledBatch(mExpiredLargeRecycle));
+      #endif
       int l1 = mLargeList.size();
 
 
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->largeSweep);
+      #endif
       STAMP(t4)
 
+      #ifdef ANDROID
+      pauseTiming.largeSweepEndNs = GcMonotonicNs();
+      #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+      if (stageLargeFrees)
+      {
+         pauseTiming.deferredLargeFreeBytes = mDeferredFrees.LargeBytes();
+         pauseTiming.deferredLargeFreeCount = mDeferredFrees.LargeCount();
+         pauseTiming.deferredRecycledBytes = mDeferredFrees.RecycledBytes();
+         pauseTiming.deferredRecycledCount = mDeferredFrees.RecycledCount();
+      }
+      if (stageNativeFinalizers)
+      {
+         pauseTiming.deferredFinalizerBytes = mDeferredFrees.NativeBytes();
+         pauseTiming.deferredFinalizerCount = mDeferredFrees.NativeCount();
+      }
+      #endif
+      #endif
       bool defragged = false;
 
       // Compact/Defrag?
       #if defined(HXCPP_GC_MOVING) && defined(HXCPP_VISIT_ALLOCS)
-      if (full)
+      if (full && (!protectGameplayPause || inForceCompact))
       {
          bool doRelease = false;
 
@@ -5410,7 +6573,8 @@ public:
 
             MoveBlockJob job(mAllBlocks);
 
-            if (MoveBlocks(job,stats) || doRelease)
+            defragged = MoveBlocks(job,stats);
+            if (defragged || doRelease)
             {
                if (doRelease)
                {
@@ -5459,6 +6623,13 @@ public:
       #endif
 
 
+      #ifdef HX_WINDOWS
+      if (pause)
+      {
+         pause->Advance(pause->defrag);
+         pause->defragged = defragged;
+      }
+      #endif
       STAMP(t5)
 
       size_t mem = mRowsInUse<<IMMIX_LINE_BITS;
@@ -5505,11 +6676,46 @@ public:
       double filled_ratio = (double)mRowsInUse/(double)(mAllBlocksCount*IMMIX_USEFUL_LINES);
       double after_gen = filled_ratio + (1.0-filled_ratio)*mGenerationalRetainEstimate;
 
-      if (sgGameplayGcMode)
+      #ifdef NOVAFLARE_GC_GENERATIONAL_PREFERENCE
+      const bool generationalAllowed = _hx_atomic_load(&sgGenerationalPreference) == gpEnabled;
+      #else
+      const bool generationalAllowed = true;
+      #endif
+
+      const double maxPredictedYoungFill = 0.75;
+      mGrowHeapBeforeYoungCollection = false;
+      if (generationalAllowed && !sgGameplayGcMode && !generational &&
+          inFreeIsFragged && automaticGcEnabled && !inMajor && !inForceCompact &&
+          after_gen >= maxPredictedYoungFill)
       {
-         sGcMode = gcmGenerational;
+         // A full mark has already reclaimed old rows. Let allocations use its
+         // existing working-memory target before choosing another full mark.
+         const size_t targetBlocks = sWorkingMemorySize >> IMMIX_BLOCK_BITS;
+         if (targetBlocks > mAllBlocksCount)
+         {
+            double retainedEstimate = mGenerationalRetainEstimate;
+            const size_t markedRows = stats.rowsInUse;
+            const size_t availableRows = mAllBlocksCount * IMMIX_USEFUL_LINES;
+            if (markedRows >= availableRows * maxYoungHeapOccupancy &&
+                markedRows > oldRowsInUse && mCurrentRowsInUse > oldRowsInUse)
+            {
+               // Near the young fallback limit, use the observed net increase
+               // as a lower bound on the rows kept since the last collection.
+               const double netRetainedRows = markedRows - oldRowsInUse;
+               const double claimedRows = mCurrentRowsInUse - oldRowsInUse;
+               retainedEstimate = std::max(retainedEstimate, std::min(1.0, netRetainedRows / claimedRows));
+            }
+            const double targetFill = (double)mRowsInUse / (targetBlocks * IMMIX_USEFUL_LINES);
+            const double predictedFill = targetFill + (1.0-targetFill)*retainedEstimate;
+            mGrowHeapBeforeYoungCollection = predictedFill < maxPredictedYoungFill;
+            #ifdef ANDROID
+            if (logAllPauses && predictedFill >= 0 && predictedFill <= 1)
+               pauseTiming.predictedYoungFillAtTargetPermille = static_cast<int>(predictedFill * 1000);
+            #endif
+         }
       }
-      else if (after_gen<0.75)
+      if (generationalAllowed &&
+          (sgGameplayGcMode || after_gen < maxPredictedYoungFill || mGrowHeapBeforeYoungCollection))
       {
          sGcMode = gcmGenerational;
       }
@@ -5519,6 +6725,11 @@ public:
          // What was I thinking here?  This breaks #851
          //gByteMarkID |= 0x30;
       }
+      #ifdef ANDROID
+      pauseTiming.generationalPreferredNext = sGcMode == gcmGenerational;
+      if (logAllPauses && after_gen >= 0 && after_gen <= 1)
+         pauseTiming.predictedYoungFillPermille = static_cast<int>(after_gen * 1000);
+      #endif
 
       #ifdef SHOW_MEM_EVENTS
       GCLOG("filled=%.2f%% + estimate = %.2f%% = %.2f%% -> %s\n",
@@ -5527,9 +6738,15 @@ public:
 
       #endif
 
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->collectorTail);
+      #endif
       if (sgGameplayGcPreparing)
          reserveGameplayHeap();
 
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->heapPrepare);
+      #endif
       createFreeList();
 
       // This saves some running/stall time, but increases the total CPU usage
@@ -5539,6 +6756,9 @@ public:
       mAllBlocksCount   = mAllBlocks.size();
       mCurrentRowsInUse = mRowsInUse;
 
+      #ifdef HX_WINDOWS
+      if (pause) pause->Advance(pause->freeList);
+      #endif
       #ifdef SHOW_MEM_EVENTS
       GCLOG("Collect Done\n");
       #endif
@@ -5599,6 +6819,9 @@ public:
       __hxt_gc_end();
       #endif
 
+      #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+      mStageNativeFinalizers = false;
+      #endif
       sgIsCollecting = false;
 
       sgLastGcPauseMs = (__hxcpp_time_stamp() - gameplayPauseStart) * 1000.0;
@@ -5606,6 +6829,16 @@ public:
          sgGameplayGcMaxPauseMs = sgLastGcPauseMs;
 
 
+      #ifdef HX_WINDOWS
+      if (pause)
+      {
+         pause->blocksAfter = mAllBlocksCount;
+         pause->largeAfter = mLargeAllocated;
+         pause->retainedRowBytes = mRowsInUse << IMMIX_LINE_BITS;
+         pause->workingBudgetBytes = sWorkingMemorySize;
+         pause->Advance(pause->collectorTail);
+      }
+      #endif
       hx::gPauseForCollect = 0x00000000;
       #ifndef HXCPP_SINGLE_THREADED_APP
          for(int i=0;i<mLocalAllocs.size();i++)
@@ -5617,6 +6850,12 @@ public:
                ReleaseFromSafe(mLocalAllocs[i]);
          }
 
+         // Transfer the detached resources once mutators can run and while
+         // the thread-state lock still excludes the next collector.
+         #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+         if (stageLargeFrees || stageNativeFinalizers)
+            mDeferredFrees.Publish();
+         #endif
          if (!inLocked)
             gThreadStateChangeLock->Unlock();
       #else
@@ -5625,6 +6864,30 @@ public:
         #endif
       #endif
 
+
+      #ifdef HX_WINDOWS
+      if (pause)
+      {
+         pause->Advance(pause->release);
+         WriteDetailedGcPause(pauseTimeline.file, *pause, inMajor, inForceCompact);
+      }
+      else if (pauseTimeline.file)
+         WriteGcPause(pauseTimeline.file, pauseStarted, inMajor, inForceCompact);
+      #endif
+      #ifdef ANDROID
+      pauseTiming.pauseEndNs = GcMonotonicNs();
+      if (pauseTiming.HasValidTimestamps() && (logAllPauses || pauseTiming.IsSlow()))
+      {
+         pauseTiming.generational = generational;
+         pauseTiming.fullReclaim = full;
+         pauseTiming.compactRequested = inForceCompact;
+         pauseTiming.allocatorLocked = inLocked;
+         if (inLocked)
+            pendingGcPauses.Add(pauseTiming);
+         else
+            pauseTiming.Log();
+      }
+      #endif
 
       PROFILE_COLLECT_SUMMARY_END;
    }
@@ -5656,23 +6919,26 @@ public:
 
    void countRows(BlockDataStats &outStats)
    {
-      if (MAX_GC_THREADS>1)
+      outStats.clear();
+      const int blockCount = mAllBlocks.size();
+      if (MAX_GC_THREADS == 1 || blockCount <= BLOCKS_PER_ROW_COUNT_JOB)
       {
-         for(int i=0;i<MAX_GC_THREADS;i++)
-            sThreadBlockDataStats[i].clear();
-         outStats.clear();
-         StartThreadJobs(tpjCountRows, mAllBlocks.size(), false, -1, true);
-         CountAsync(outStats);
-         StopThreadJobs(false);
-         for(int i=0;i<MAX_GC_THREADS;i++)
-            outStats.add(sThreadBlockDataStats[i]);
+         for (int blockId = 0; blockId < blockCount; ++blockId)
+            mAllBlocks[blockId]->countRowsIfNeeded(outStats);
+         return;
       }
-      else
-      {
-         outStats.clear();
-         for(int i=0;i<mAllBlocks.size();i++)
-            mAllBlocks[i]->countRowsIfNeeded(outStats);
-      }
+
+      for (int workerId = 0; workerId < MAX_GC_THREADS; ++workerId)
+         sThreadBlockDataStats[workerId].clear();
+
+      // The controller can process one batch while the workers start.
+      const int workerJobs = (blockCount - 1) / BLOCKS_PER_ROW_COUNT_JOB;
+      StartThreadJobs(tpjCountRows, workerJobs, false, -1, true);
+      CountAsync(outStats);
+      StopThreadJobs(false);
+
+      for (int workerId = 0; workerId < MAX_GC_THREADS; ++workerId)
+         outStats.add(sThreadBlockDataStats[workerId]);
    }
 
 
@@ -5696,8 +6962,9 @@ public:
       }
 
       mFreeBlocks.clear();
-      int extra = std::max( mAllBlocks.size(), 8<<IMMIX_BLOCK_GROUP_BITS);
-      mFreeBlocks.safeReserveExtra(extra);
+      // Block growth appends entries without reallocating the list read by mutators.
+      int growthEntries = std::max(mAllBlocks.size(), 8 << IMMIX_BLOCK_GROUP_BITS);
+      mFreeBlocks.safeReserveExtra(freeCount + growthEntries);
       mFreeBlocks.setSize(freeCount);
 
       // Exact row-count buckets preserve the old smallest-hole-first order
@@ -5835,6 +7102,10 @@ public:
    size_t mTotalAfterLastCollect;
    size_t mAllBlocksCount;
    double mGenerationalRetainEstimate;
+   #ifdef HXCPP_GC_GENERATIONAL
+   bool mPreviousAllocationGcWhileDisabled;
+   bool mGrowHeapBeforeYoungCollection;
+   #endif
 
    hx::MarkContext mMarker;
 
@@ -5853,12 +7124,26 @@ public:
    hx::QuickVec<LocalAllocator *> mLocalAllocs;
    LocalAllocator *mLocalPool[LOCAL_POOL_SIZE];
    hx::QuickVec<unsigned int *> largeObjectRecycle;
+   #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+   hx::QuickVec<unsigned int *> mExpiredLargeRecycle;
+   #endif
+   #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+   DeferredGcFrees mDeferredFrees;
+   bool mStageNativeFinalizers = false;
+   #endif
 };
 
 
 
 namespace hx
 {
+
+#ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+bool DeferNativeFinalizerRelease(const NativeFinalizerRelease &release)
+{
+   return sGlobalAlloc->DeferNativeFinalizer(release);
+}
+#endif
 
 MarkChunk *MarkChunk::swapForNew()
 {
@@ -6092,6 +7377,8 @@ public:
       mGlobalStackLock = false;
       #ifdef HX_WINDOWS
       mID = GetCurrentThreadId();
+      #elif defined(ANDROID)
+      mID = gettid();
       #endif
 
       #ifdef HXCPP_GC_GENERATIONAL
@@ -6388,7 +7675,7 @@ public:
       __attribute__((no_sanitize("thread")))
      #endif
    #endif
-   void WaitForSafe()
+   void RequestSafePoint()
    {
       #ifndef HXCPP_SINGLE_THREADED_APP
       if (!mGCFreeZone)
@@ -6400,7 +7687,33 @@ public:
          #else
          spaceEnd = 0;
          #endif
+      }
+      #endif
+   }
+
+   #if defined(__has_feature)
+     #if __has_feature(thread_sanitizer)
+      __attribute__((no_sanitize("thread")))
+     #endif
+   #endif
+   void WaitForSafe(GcThreadWait *longestWait)
+   {
+      #ifndef HXCPP_SINGLE_THREADED_APP
+      if (!mGCFreeZone)
+      {
+         #ifdef ANDROID
+         const std::uint64_t waitStartNs = GcMonotonicNs();
+         #endif
          mReadyForCollect.Wait();
+         #ifdef ANDROID
+         const std::uint64_t waitEndNs = GcMonotonicNs();
+         if (waitStartNs && waitEndNs >= waitStartNs &&
+             waitEndNs - waitStartNs > longestWait->durationNs)
+         {
+            longestWait->durationNs = waitEndNs - waitStartNs;
+            longestWait->threadId = mID;
+         }
+         #endif
       }
       #endif
    }
@@ -6718,9 +8031,14 @@ inline LocalAllocator *GetLocalAlloc(bool inAllowEmpty=false)
 }
 
 #ifndef HXCPP_SINGLE_THREADED_APP
-void WaitForSafe(LocalAllocator *inAlloc)
+void RequestSafePoint(LocalAllocator *inAlloc)
 {
-   inAlloc->WaitForSafe();
+   inAlloc->RequestSafePoint();
+}
+
+void WaitForSafe(LocalAllocator *inAlloc, GcThreadWait *longestWait)
+{
+   inAlloc->WaitForSafe(longestWait);
 }
 
 void ReleaseFromSafe(LocalAllocator *inAlloc)
@@ -7065,6 +8383,9 @@ void NewMarkedObject(hx::Object *inPtr)
 
 void RegisterCurrentThread(void *inTopOfStack)
 {
+   // Keep the pooled allocator visible to GC throughout callback-thread handoff.
+   // GetPooledAllocator and AttachThread use the same recursive mutex.
+   AutoLock callbackHandoffLock(*gThreadStateChangeLock);
    // Create a local-alloc
    LocalAllocator *local = sGlobalAlloc->GetPooledAllocator();
    if (!local)
@@ -7166,6 +8487,13 @@ public:
 
 } // end namespace hx
 
+
+#ifdef NOVAFLARE_GC_GENERATIONAL_PREFERENCE
+void __hxcpp_novaflare_configure_generational_gc(bool inEnabled)
+{
+   _hx_atomic_compare_exchange(&sgGenerationalPreference, gpUnconfigured, inEnabled ? gpEnabled : gpDisabled);
+}
+#endif
 
 void __hxcpp_gc_enter_gameplay(int inReserveBytes, int inMaxHeadroomBytes)
 {

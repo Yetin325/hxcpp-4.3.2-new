@@ -681,6 +681,27 @@ void ScriptCallable::compile()
 }
 #endif
 
+struct UnloadedBody : public CppiaExpr
+{
+   const char *getName() { return "UnloadedBody"; }
+
+   void runVoid(CppiaCtx *ctx)
+   {
+      hx::Throw( HX_CSTRING("Called a function from a cppia class that has been unloaded") );
+   }
+};
+
+static UnloadedBody sUnloadedBody;
+
+void ScriptCallable::deactivate()
+{
+   body = &sUnloadedBody;
+   #ifdef CPPIA_JIT
+   compiled = 0;
+   #endif
+}
+
+
 // --- CppiaClosure ----
 
 
@@ -754,6 +775,11 @@ public:
                case etFloat:
                   return ctx->getFloat();
                case etInt:
+                  // Dynamic closures must preserve the declared Bool type.
+                  if (function->data && function->returnTypeId >= 0 &&
+                      function->returnTypeId < (int)function->data->types.size() &&
+                      function->data->types[function->returnTypeId]->haxeClass==ClassOf<bool>())
+                     return Dynamic(ctx->getInt()!=0);
                   return ctx->getInt();
                case etString:
                   return ctx->getString();
@@ -777,6 +803,11 @@ public:
          case etFloat:
             return ctx->getFloat( );
          case etInt:
+            // Match the JIT path when a Bool result is boxed as Dynamic.
+            if (function->data && function->returnTypeId >= 0 &&
+                function->returnTypeId < (int)function->data->types.size() &&
+                function->data->types[function->returnTypeId]->haxeClass==ClassOf<bool>())
+               return Dynamic(ctx->getInt()!=0);
             return ctx->getInt( );
          case etString:
             return ctx->getString( );

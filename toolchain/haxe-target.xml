@@ -234,6 +234,7 @@
   <ext value="${LIBEXTRA}.a" if="watchsimulator" unless="dll_import" />
 
   <section if="android">
+     <depend name="${HXCPP}/toolchain/android-toolchain-clang.xml" if="HXCPP_ARM64 || HXCPP_X86_64" unless="static_link || exe_link" />
      <ext value="${LIBEXTRA}.so" />
      <ext value="${LIBEXTRA}.a"  if="static_link" />
      <ext value="${LIBEXTRA}" if="exe_link" />

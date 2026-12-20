@@ -1,5 +1,8 @@
 #include <hxcpp.h>
 #include <map>
+#if defined(HX_WINDOWS) && !defined(HXCPP_DEBUG)
+   #include <hx/QuickVec.h>
+#endif
 
 #ifdef ANDROID
 #include <android/log.h>
@@ -11,6 +14,19 @@ namespace hx
 
 typedef std::map<String,Class> ClassMap;
 static ClassMap *sClassMap = 0;
+
+#if defined(HX_WINDOWS) && !defined(HXCPP_DEBUG)
+static QuickVec<Class_obj *> sClassMarkList;
+static bool sClassMarkListDirty = true;
+#endif
+
+static void setRegisteredClass(const String &name, Class type)
+{
+   (*sClassMap)[name] = type;
+   #if defined(HX_WINDOWS) && !defined(HXCPP_DEBUG)
+   sClassMarkListDirty = true;
+   #endif
+}
 
 Class _hx_RegisterClass(const String &inClassName, CanCastFunc inCanCast,
                     String inStatics[], String inMembers[],
@@ -41,7 +57,7 @@ Class _hx_RegisterClass(const String &inClassName, CanCastFunc inCanCast,
                                   #endif
                                   );
    Class c(obj);
-   (*sClassMap)[inClassName] = c;
+   setRegisteredClass(inClassName, c);
    return c;
 }
 
@@ -49,7 +65,17 @@ void _hx_RegisterClass(const String &inClassName, Class inClass)
 {
    if (sClassMap==0)
       sClassMap = new ClassMap;
-   (*sClassMap)[inClassName] = inClass;
+   setRegisteredClass(inClassName, inClass);
+}
+
+// Only remove or restore the class if no later registration has replaced it.
+void _hx_ReplaceClassIfSame(const String &inClassName, Class inExpected, Class inReplacement)
+{
+   if (!sClassMap) return;
+   ClassMap::iterator found = sClassMap->find(inClassName);
+   if (found == sClassMap->end() || found->second.mPtr != inExpected.mPtr) return;
+   if (inReplacement.mPtr) found->second = inReplacement;
+   else sClassMap->erase(found);
 }
 
 
@@ -119,7 +145,7 @@ void Class_obj::registerScriptable(bool inOverwrite)
 {
    if (!inOverwrite && sClassMap->find(mName)!=sClassMap->end())
       return;
-   (*sClassMap)[ mName ] = this;
+   setRegisteredClass(mName, this);
 }
 
 Class Class_obj::GetSuper()
@@ -315,13 +341,31 @@ const hx::StaticInfo* Class_obj::GetStaticStorage(String inName)
 
 void MarkClassStatics(hx::MarkContext *__inCtx)
 {
-   #ifdef HXCPP_DEBUG
+   #if defined(HX_WINDOWS) && !defined(HXCPP_DEBUG)
+   if (!sClassMarkListDirty)
+   {
+      for (int classIndex = 0; classIndex < sClassMarkList.size(); ++classIndex)
+      {
+         Class_obj *type = sClassMarkList[classIndex];
+         if (type->__meta__.mPtr || type->mMarkFunc)
+            type->MarkStatics(__inCtx);
+      }
+      return;
+   }
+   // Build the list in map order while marking the first collection after registration.
+   sClassMarkList.clear();
+   sClassMarkListDirty = !sClassMarkList.safeReserveExtra(static_cast<int>(sClassMap->size()));
+   #elif defined(HXCPP_DEBUG)
    MarkPushClass("MarkClassStatics",__inCtx);
    #endif
    ClassMap::iterator end = sClassMap->end();
    for(ClassMap::iterator i = sClassMap->begin(); i!=end; ++i)
    {
       Class c = i->second;
+      #if defined(HX_WINDOWS) && !defined(HXCPP_DEBUG)
+      if (!sClassMarkListDirty)
+         sClassMarkList.push(c.mPtr);
+      #endif
       if (c->__meta__.mPtr || c->mMarkFunc)
       {
          #ifdef HXCPP_DEBUG

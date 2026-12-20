@@ -4,9 +4,19 @@ import utest.Test;
 import utest.Assert;
 import haxe.io.Bytes;
 import cpp.vm.Gc;
+import cpp.vm.WeakRef;
+import haxe.ds.IntMap;
 
 class CustomObject {
 	public function new():Void {}
+}
+
+private class GcArrayEntry {
+	public final id:Int;
+
+	public function new(id:Int) {
+		this.id = id;
+	}
 }
 
 class TestGC extends Test {
@@ -97,6 +107,56 @@ class TestGC extends Test {
 		Assert.notNull(zombie);
 		Assert.isOfType(zombie, Bytes);
 		Assert.isNull(gc());
+	}
+
+	function makeObjectArray(length:Int, firstId:Int, references:IntMap<WeakRef<GcArrayEntry>>):Array<GcArrayEntry> {
+		var values:Array<GcArrayEntry> = [];
+		for (index in 0...length) {
+			switch (index & 7) {
+				case 1: values.push(values[0]);
+				case 2: values.push(null);
+				default:
+					var value = new GcArrayEntry(firstId + index);
+					values.push(value);
+					references.set(value.id, new WeakRef(value));
+			}
+		}
+		return values;
+	}
+
+	public function testObjectArrayMarking():Void {
+		var lengths = [4095, 4096, 4113, 16383, 16384, 16417, 49169];
+		var references = new IntMap<WeakRef<GcArrayEntry>>();
+		var arrays = [for (arrayIndex in 0...lengths.length) makeObjectArray(lengths[arrayIndex], arrayIndex << 16, references)];
+		clearStack(10);
+		Gc.run(true);
+
+		for (arrayIndex in 0...lengths.length) {
+			var length = lengths[arrayIndex];
+			var values = arrays[arrayIndex];
+			if (values == null || values.length != length) {
+				Assert.fail('Missing object array of length $length after GC');
+				return;
+			}
+
+			for (index in 0...length) {
+				var value = values[index];
+				var position = index & 7;
+				var valid = switch (position) {
+					case 1: value != null && value == values[0];
+					case 2: value == null;
+					default:
+						var id = (arrayIndex << 16) + index;
+						var reference = references.get(id);
+						value != null && value.id == id && reference != null && reference.get() == value;
+				};
+				if (!valid) {
+					Assert.fail('Invalid object at $index in array of length $length after GC');
+					return;
+				}
+			}
+		}
+		Assert.pass();
 	}
 
 	public function testBigStack():Void {

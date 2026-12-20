@@ -32,6 +32,9 @@ extern void __hxt_gc_free_large(void* obj);
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_reachable(hx::Object *inKeep);
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_enable(bool inEnable);
 HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_collect(bool inMajor=true);
+#ifdef NOVAFLARE_GC_GENERATIONAL_PREFERENCE
+HXCPP_EXTERN_CLASS_ATTRIBUTES void  __hxcpp_novaflare_configure_generational_gc(bool inEnabled);
+#endif
 HXCPP_EXTERN_CLASS_ATTRIBUTES void   __hxcpp_gc_compact();
 HXCPP_EXTERN_CLASS_ATTRIBUTES int   __hxcpp_gc_trace(hx::Class inClass, bool inPrint);
 HXCPP_EXTERN_CLASS_ATTRIBUTES int   __hxcpp_gc_used_bytes();

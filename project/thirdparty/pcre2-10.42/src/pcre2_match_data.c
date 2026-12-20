@@ -170,4 +170,24 @@ return offsetof(pcre2_match_data, ovector) +
   2 * (match_data->oveccount) * sizeof(PCRE2_SIZE);
 }
 
+/* hxcpp matches use the default allocator and keep the subject borrowed. */
+PCRE2_EXP_DEFN PCRE2_SIZE
+PCRE2_SUFFIX(hxcpp_pcre2_release_size_)(void *code, void *data)
+{
+pcre2_match_data *match_data = (pcre2_match_data *)data;
+PCRE2_SIZE code_size = 0;
+if (code != NULL && pcre2_pattern_info((pcre2_code *)code, PCRE2_INFO_SIZE,
+    &code_size) != 0)
+  return (PCRE2_SIZE)-1;
+if (match_data == NULL) return code_size;
+return code_size + pcre2_get_match_data_size(match_data) + match_data->heapframes_size;
+}
+
+PCRE2_EXP_DEFN void
+PCRE2_SUFFIX(hxcpp_pcre2_release_)(void *code, void *match_data)
+{
+pcre2_code_free((pcre2_code *)code);
+pcre2_match_data_free((pcre2_match_data *)match_data);
+}
+
 /* End of pcre2_match_data.c */

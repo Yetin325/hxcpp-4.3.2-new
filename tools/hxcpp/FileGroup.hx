@@ -209,6 +209,12 @@ class FileGroup
          {
             // Does not affect build
          }
+         else if (name=="HXCPP_ALIGN_ALLOC" || name=="HXCPP_GC_NURSERY" ||
+                  name=="HXCPP_GC_GENERATIONAL" || name=="NOVAFLARE_GC_GENERATIONAL_PREFERENCE")
+         {
+            // Generated allocation code must match the collector's layout and barriers.
+            result.push(def);
+         }
          else if (name.indexOf("hxcpp")>=0 || name=="scriptable" || name.indexOf("dll")>=0 || name=="no_console" ||
             name.substr(0,8)=="android-" || name.substr(0,4)=="ndkv" || name=="toolchain" || name=="platform" ||
               name=="toolchain_version" || name=="android_ndk_root" )

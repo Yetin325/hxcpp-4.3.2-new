@@ -5,6 +5,11 @@
 	#error "Error: HXCPP_TRACY must be defined."
 #endif
 
+// Match the on-demand client when compiling inline C++ scoped zones.
+#if defined(HXCPP_TRACY_ON_DEMAND) && !defined(TRACY_ON_DEMAND)
+#define TRACY_ON_DEMAND
+#endif
+
 #define TRACY_ENABLE
 #include <hxcpp.h>
 #include "../../project/thirdparty/tracy-0.12.0/tracy/TracyC.h"

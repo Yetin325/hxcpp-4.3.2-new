@@ -10,11 +10,27 @@ namespace hx
 
 static int sScriptId = 0;
 
+CppiaModule::InterfaceSlots CppiaModule::interfaceSlots;
+
 
 const char **sgNativeNameSlots = 0;
 int sgNativeNameSlotCount = 0;
 
 Array<Dynamic> gAllCppiaModules;
+
+static CppiaModule *sLoadingModule = 0;
+
+void _hx_cppia_track_expr(void *inExpr)
+{
+   if (sLoadingModule)
+      sLoadingModule->allExprs.insert((CppiaExpr *)inExpr);
+}
+
+void _hx_cppia_untrack_expr(void *inExpr)
+{
+   if (sLoadingModule)
+      sLoadingModule->allExprs.erase((CppiaExpr *)inExpr);
+}
 
 std::vector<hx::Resource> scriptResources;
 
@@ -29,8 +45,9 @@ CppiaModule::CppiaModule()
    creatingClass = 0;
    creatingFunction = 0;
    scriptId = ++sScriptId;
+   unloaded = false;
    strings = Array_obj<String>::__new(0,0);
-   if (sgNativeNameSlotCount>0)
+   if (sgNativeNameSlotCount>0 && interfaceSlots.empty())
       for(int i=2;i<sgNativeNameSlotCount;i++)
          interfaceSlots[sgNativeNameSlots[i]] = i;
 
@@ -52,18 +69,39 @@ void CppiaModule::setDebug(CppiaExpr *outExpr, int inFileId, int inLine)
 
 // --- CppiaModule -------------------------
 
+// Frees the code and leaves everything a raw pointer can still reach in place.
+void CppiaModule::unload()
+{
+   if (unloaded)
+      return;
+   unloaded = true;
+
+   for(int i=0;i<classes.size();i++)
+      if (classes[i])
+         classes[i]->deactivate();
+
+   main = 0;
+
+   for(hx::UnorderedSet<CppiaExpr *>::iterator i = allExprs.begin(); i != allExprs.end(); ++i)
+   {
+      ScriptCallable *callable = dynamic_cast<ScriptCallable *>(*i);
+      // ends up not freeing the module totally, we do suffer a cost. But it's small.
+      if (callable)
+         callable->deactivate();
+   }
+}
+
+
 CppiaModule::~CppiaModule()
 {
-   delete main;
-   for(int i=0;i<classes.size();i++)
-      delete classes[i];
+   unload();
 }
 
 void CppiaModule::link()
 {
    DBGLOG("Resolve registered - super\n");
    HaxeNativeClass::link();
-   
+
    DBGLOG("Resolve typeIds\n");
    for(int t=0;t<types.size();t++)
       types[t]->link(*this);
@@ -185,7 +223,10 @@ int CppiaModule::getInterfaceSlot(const std::string &inName)
    InterfaceSlots::iterator it = interfaceSlots.find(inName);
    if (it==interfaceSlots.end())
    {
-      int result = interfaceSlots.size()+1;
+      int result = 1;
+      for(InterfaceSlots::iterator used = interfaceSlots.begin(); used!=interfaceSlots.end(); ++used)
+         if (used->second >= result)
+            result = used->second + 1;
       interfaceSlots[inName] = result;
       return result;
    }
@@ -299,6 +340,9 @@ public:
 
    void boot()
    {
+      if (cppia->unloaded)
+         hx::Throw( HX_CSTRING("Cannot boot a cppia module that has been unloaded") );
+
       if (booted)
          return;
 
@@ -319,6 +363,9 @@ public:
 
    void run()
    {
+      if (cppia->unloaded)
+         hx::Throw( HX_CSTRING("Cannot run a cppia module that has been unloaded") );
+
       if (!booted)
          boot();
       if (cppia->main)
@@ -342,6 +389,11 @@ public:
             hx::Throw(error);
          }
       }
+   }
+
+   void unload()
+   {
+      cppia->unload();
    }
 
    ::hx::Class resolveClass( ::String inName)
@@ -368,6 +420,9 @@ CppiaLoadedModule LoadCppia(const unsigned char *inData, int inDataLength)
    CppiaModule   *cppiaPtr = new CppiaModule();
    CppiaLoadedModule loadedModule = new CppiaObject(cppiaPtr);
    gAllCppiaModules->push(loadedModule);
+
+   // Attribute every expression allocated from here on to this module.
+   sLoadingModule = cppiaPtr;
 
 
    CppiaModule   &cppia = *cppiaPtr;
@@ -460,7 +515,7 @@ CppiaLoadedModule LoadCppia(const unsigned char *inData, int inDataLength)
          scriptResources[count].mDataLength = 0;
          scriptResources[count].mData = 0;
          scriptResources[count].mName = String();
-         
+
          RegisterResources(&scriptResources[0]);
       }
       else
@@ -470,8 +525,8 @@ CppiaLoadedModule LoadCppia(const unsigned char *inData, int inDataLength)
    }
    catch(const char *errorString)
    {
-      error = HX_CSTRING("Error reading file ") + String(errorString) + 
-                HX_CSTRING(", line ") + String(stream.line) + HX_CSTRING(", char ") + 
+      error = HX_CSTRING("Error reading file ") + String(errorString) +
+                HX_CSTRING(", line ") + String(stream.line) + HX_CSTRING(", char ") +
                    String(stream.pos);
    }
 
@@ -501,6 +556,8 @@ CppiaLoadedModule LoadCppia(const unsigned char *inData, int inDataLength)
          }
       #endif
    }
+
+   sLoadingModule = 0;
 
    if (error.raw_ptr())
       hx::Throw(error);

@@ -1,10 +1,29 @@
 #include <hxcpp.h>
 #include <string.h>
+#include "../../gc/DeferredNativeFinalizer.h"
 
 #define PCRE2_STATIC
 #define PCRE2_CODE_UNIT_WIDTH 0
 
 #include <pcre2.h>
+
+#ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+extern "C"
+{
+void hxcpp_pcre2_release_8(void *, void *);
+PCRE2_SIZE hxcpp_pcre2_release_size_8(void *, void *);
+#ifdef HX_SMART_STRINGS
+void hxcpp_pcre2_release_16(void *, void *);
+PCRE2_SIZE hxcpp_pcre2_release_size_16(void *, void *);
+#endif
+}
+
+static void releaseNativeRegex(const hx::NativeFinalizerRelease &release)
+{
+   if ((release.resource || release.auxiliary) && !hx::DeferNativeFinalizerRelease(release))
+      release.release(release.resource, release.auxiliary);
+}
+#endif
 
 #define PCRE(o)      ((pcredata*)o.mPtr)
 
@@ -124,12 +143,19 @@ struct pcredata : public hx::Object
 
    void destroy()
    {
+      #ifdef HXCPP_DEFER_IMMIX_NATIVE_FREES
+      releaseNativeRegex({rUtf8, match_data8, hxcpp_pcre2_release_8, hxcpp_pcre2_release_size_8});
+      #ifdef HX_SMART_STRINGS
+      releaseNativeRegex({rUtf16, match_data16, hxcpp_pcre2_release_16, hxcpp_pcre2_release_size_16});
+      #endif
+      #else
       pcre2_code_free_8( rUtf8 );
       pcre2_match_data_free_8( match_data8 );
 
       #ifdef HX_SMART_STRINGS
       pcre2_code_free_16( rUtf16 );
       pcre2_match_data_free_16( match_data16 );
+      #endif
       #endif
    }
 
